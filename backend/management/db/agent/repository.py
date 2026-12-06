@@ -1,14 +1,15 @@
 # Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All rights reserved.
 
-from management.utils.orm import as_dict, filter_property
+from infrastructure.rdb.orm import as_dict, filter_property
 from contracts.errors.exceptions import AgentNotFoundError, TenantResourceLimitError
 import logging
+from contextlib import contextmanager
 from typing import List, Optional, Sequence, Tuple
 from sqlalchemy import String, and_, cast, func, or_, text, tuple_, update
 from sqlalchemy.orm import aliased
 
-from management.db.client import get_db_session
-from management.utils.orm import as_dict, filter_property
+from infrastructure.rdb.client import get_db_session
+from infrastructure.rdb.orm import as_dict, filter_property
 from management.db.models import AgentInfo, ToolInstance, AgentRelation, AgentVersion
 from management.db.agent.version import query_current_version_no
 from management.db.tool.repository import query_tool_knowledge_references
@@ -18,6 +19,22 @@ from contracts.errors.exceptions import AgentNotFoundError, TenantResourceLimitE
 from management.utils.serialization import convert_list_to_string
 
 logger = logging.getLogger("agent_db")
+
+
+@contextmanager
+def agent_draft_operation_lock(agent_id: int, tenant_id: str, operation: str):
+    """Serialize recoverable draft operations across processes without waiting.
+
+    The owning transaction releases the advisory lock even after process failure.
+    This is separate from row locks so existing conditional update helpers can
+    commit on their own connections while the operation remains serialized.
+    """
+    with get_db_session() as session:
+        acquired = session.execute(
+            text("SELECT pg_try_advisory_xact_lock(hashtextextended(:lock_key, 0))"),
+            {"lock_key": f"agent-draft:{tenant_id}:{agent_id}:{operation}"},
+        ).scalar()
+        yield bool(acquired)
 
 
 def _enforce_tenant_agent_limit(session, tenant_id: str) -> None:
@@ -156,7 +173,7 @@ def is_system_agent(agent_id: int, tenant_id: str) -> bool:
             session.query(AgentInfo.agent_id)
             .filter(
                 AgentInfo.agent_id == agent_id,
-                AgentInfo.tenant_id == tenant_id,
+                or_(AgentInfo.tenant_id == tenant_id, AgentInfo.tenant_id == ASSET_OWNER_TENANT_ID),
                 AgentInfo.agent_origin == "SYSTEM",
                 AgentInfo.delete_flag != "Y",
             )
@@ -299,7 +316,10 @@ def create_agent(agent_info, tenant_id: str, user_id: str):
     :return: Created agent object
     """
     info_with_metadata = dict(agent_info)
-    info_with_metadata.setdefault("max_steps", 15)
+    if info_with_metadata.get("max_steps") is None:
+        info_with_metadata["max_steps"] = 15
+    if info_with_metadata.get("provide_run_summary") is None:
+        info_with_metadata["provide_run_summary"] = False
     info_with_metadata.setdefault("is_main_agent", True)
     info_with_metadata.setdefault("verification_config", None)
     info_with_metadata.setdefault("context_policy", None)
@@ -343,6 +363,10 @@ def create_agent(agent_info, tenant_id: str, user_id: str):
             "is_main_agent": new_agent.is_main_agent,
             "provide_run_summary": new_agent.provide_run_summary,
             "allow_chat_metadata": bool(new_agent.allow_chat_metadata),
+            "allow_mcp_header_passthrough": bool(
+                getattr(new_agent, "allow_mcp_header_passthrough", False)
+            ),
+            "enable_memory": getattr(new_agent, "enable_memory", True),
             "enable_protocol_repair_retry": new_agent.enable_protocol_repair_retry,
             "business_description": new_agent.business_description,
             "business_logic_model_id": new_agent.business_logic_model_id,
@@ -493,6 +517,8 @@ def update_agent_draft_fields(
     agent_id: int,
     tenant_id: str,
     fields: dict,
+    *,
+    expected_fields: dict | None = None,
 ) -> int:
     """Update only explicit AgentInfo draft fields within one tenant."""
     if not fields:
@@ -507,13 +533,14 @@ def update_agent_draft_fields(
                 AgentInfo.tenant_id == tenant_id,
                 AgentInfo.version_no == 0,
                 AgentInfo.delete_flag != "Y",
+                *(getattr(AgentInfo, key) == value for key, value in (expected_fields or {}).items()),
             )
             .values(**values)
         )
         return result.rowcount
 
 
-def delete_agent_by_id(agent_id, tenant_id: str, user_id: str):
+def delete_agent_by_id(agent_id, tenant_id: str, user_id: str, *, protect_published_references: bool = False):
     """
     Delete an agent in the database (all versions).
     :param agent_id: ID of the agent to delete
@@ -522,8 +549,13 @@ def delete_agent_by_id(agent_id, tenant_id: str, user_id: str):
     :return: None
     """
     from sqlalchemy import update as sqlalchemy_update
+    from management.db.agent.version import lock_agent_versions, reject_collaborator_references
 
     with get_db_session() as session:
+        if protect_published_references:
+            lock_agent_versions(session, agent_id, tenant_id, 0)
+            lock_agent_versions(session, agent_id, tenant_id, None)
+            reject_collaborator_references(session, agent_id, tenant_id, user_id)
         # Soft delete all agent versions (version_no >= 0)
         session.execute(
             sqlalchemy_update(AgentInfo)
@@ -605,6 +637,29 @@ def query_agent_info_by_ids(tenant_id: str, agent_ids: list[int]) -> list[dict]:
             .all()
         )
         return [as_dict(agent) for agent in agents]
+
+
+def query_published_discovery_candidates(tenant_id: str) -> list[dict]:
+    """Read visibility and version pointers without loading draft configuration."""
+    with get_db_session() as session:
+        rows = (
+            session.query(
+                AgentInfo.agent_id, AgentInfo.created_by, AgentInfo.group_ids,
+                AgentInfo.enabled, AgentInfo.current_version_no,
+            )
+            .filter(
+                AgentInfo.tenant_id == tenant_id,
+                AgentInfo.version_no == 0,
+                AgentInfo.delete_flag != "Y",
+                AgentInfo.enabled.is_(True),
+                AgentInfo.current_version_no > 0,
+                or_(AgentInfo.agent_origin.is_(None), AgentInfo.agent_origin != "SYSTEM"),
+                or_(AgentInfo.system_key.is_(None), AgentInfo.system_key == ""),
+            )
+            .order_by(AgentInfo.create_time.desc(), AgentInfo.agent_id.desc())
+            .all()
+        )
+        return [dict(row._mapping) for row in rows]
 
 
 def batch_search_agent_display_names(agent_ids: List[int], tenant_id: str) -> dict:
@@ -707,9 +762,11 @@ def insert_related_agent(
         tenant_id: Tenant ID
         user_id: User ID
         version_no: Parent agent version number. Default 0 = draft/editing state
-        selected_agent_version_no: Pinned version of child agent. None = runtime fallback to child current_version_no
+        selected_agent_version_no: Pinned child version. None selects its current published version.
     """
     _ensure_system_relation_mutation_allowed(parent_agent_id, tenant_id, allow_system)
+    from management.db.agent.version import lock_agent_versions, query_current_version_no, require_collaborator_snapshots
+
     try:
         relation_info = {
             "parent_agent_id": parent_agent_id,
@@ -721,6 +778,13 @@ def insert_related_agent(
             "updated_by": user_id,
         }
         with get_db_session() as session:
+            if not lock_agent_versions(session, parent_agent_id, tenant_id, version_no):
+                return False
+            if selected_agent_version_no is None:
+                relation_info["selected_agent_version_no"] = query_current_version_no(
+                    child_agent_id, tenant_id, db_session=session,
+                )
+            require_collaborator_snapshots(session, tenant_id, [relation_info])
             new_relation = AgentRelation(**filter_property(relation_info, AgentRelation))
             session.add(new_relation)
             session.flush()
@@ -818,6 +882,9 @@ def update_related_agents(
     related_agents: Optional[List[dict]] = None,
     version_no: int = 0,
     allow_system: bool = False,
+    *,
+    expected_relations: dict[int, int | None] | None = None,
+    require_current_targets: bool = False,
 ):
     """
     Update related agents for a parent agent by replacing all existing relations.
@@ -834,9 +901,18 @@ def update_related_agents(
         version_no: Version number to filter. Default 0 = draft/editing state
     """
     _ensure_system_relation_mutation_allowed(parent_agent_id, tenant_id, allow_system)
+    from contracts.errors.exceptions import AgentRelationConflict, AgentRelationValidationError
+    from management.db.agent.version import query_current_version_no, require_collaborator_snapshots
+
     new_related_ids, version_map = _parse_related_agents(related_agents)
 
     with get_db_session() as session:
+        parent = session.query(AgentInfo.agent_id).filter(
+            AgentInfo.agent_id == parent_agent_id,
+            AgentInfo.tenant_id == tenant_id,
+            AgentInfo.version_no == version_no,
+            AgentInfo.delete_flag != "Y",
+        ).with_for_update().first()
         current_relations = (
             session.query(AgentRelation)
             .filter(
@@ -848,7 +924,51 @@ def update_related_agents(
             .all()
         )
 
-        current_related_ids = {rel.selected_agent_id for rel in current_relations}
+        persisted = {rel.selected_agent_id: rel.selected_agent_version_no for rel in current_relations}
+        current_related_ids = set(persisted)
+        if expected_relations is not None:
+            if parent is None:
+                return False
+            if expected_relations != persisted:
+                if {child_id: version_map.get(child_id) for child_id in new_related_ids} == persisted:
+                    return True
+                return False
+        else:
+            # ID-only requests preserve stored pins and resolve newly selected or unpinned children.
+            for child_id in sorted(new_related_ids - version_map.keys()):
+                target = persisted.get(child_id)
+                if target is None:
+                    target = query_current_version_no(child_id, tenant_id, db_session=session)
+                    if not target or target <= 0:
+                        raise AgentRelationValidationError(f"Sub-agent {child_id} has no published version")
+                version_map[child_id] = target
+
+        changed = {
+            child_id: version_map.get(child_id)
+            for child_id in new_related_ids
+            if child_id not in persisted or version_map.get(child_id) != persisted[child_id]
+        }
+        if parent is None and changed:
+            raise AgentRelationValidationError("Parent Agent version is unavailable")
+        if require_current_targets:
+            for child_id, target in sorted(changed.items()):
+                child = session.query(AgentInfo).filter(
+                    AgentInfo.agent_id == child_id,
+                    AgentInfo.tenant_id.in_((tenant_id, ASSET_OWNER_TENANT_ID)),
+                    AgentInfo.version_no == 0,
+                    AgentInfo.delete_flag == "N",
+                ).with_for_update(read=True).first()
+                if child is None or not target or child.current_version_no != target:
+                    raise AgentRelationConflict("collaborator_version_changed", [{"agent_id": child_id}])
+        try:
+            require_collaborator_snapshots(session, tenant_id, [
+                {"selected_agent_id": child_id, "selected_agent_version_no": target}
+                for child_id, target in changed.items()
+            ])
+        except ValueError as exc:
+            if require_current_targets:
+                raise AgentRelationConflict("collaborator_version_changed") from exc
+            raise AgentRelationValidationError(str(exc)) from exc
 
         ids_to_delete = current_related_ids - new_related_ids
         ids_to_add = new_related_ids - current_related_ids
@@ -865,6 +985,8 @@ def update_related_agents(
         _add_new_relations(session, parent_agent_id, tenant_id, user_id, version_no, ids_to_add, version_map)
 
         _update_existing_relations(current_relations, ids_to_update, version_map, user_id)
+    if expected_relations is not None:
+        return True
 
 
 def delete_agent_relationship(

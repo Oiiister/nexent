@@ -38,14 +38,10 @@ vi.mock("@/app/[locale]/agents/components/agent-config-actions", () => ({
   default: function MockAgentConfigActions({
     agentId,
     readOnly,
-    onConfigure,
-    onPublish,
     onManageVersions,
   }: {
     agentId: number;
     readOnly: boolean;
-    onConfigure: (agentId: number) => void;
-    onPublish: (agentId: number) => void;
     onManageVersions: (agentId: number) => void;
   }) {
     const [open, setOpen] = useState(false);
@@ -60,16 +56,6 @@ vi.mock("@/app/[locale]/agents/components/agent-config-actions", () => ({
         </button>
         {open && (
           <>
-            <button type="button" onClick={() => onConfigure(agentId)}>
-              配置
-            </button>
-            <button
-              type="button"
-              disabled={readOnly}
-              onClick={() => onPublish(agentId)}
-            >
-              发布
-            </button>
             <button type="button" onClick={() => onManageVersions(agentId)}>
               版本管理
             </button>
@@ -85,7 +71,7 @@ const publishedAgent = {
   name: "health_agent",
   display_name: "健康小助手",
   description: "一个专业、全面的健康咨询智能体，提供可靠、实用的健康信息。",
-  tags: ["医疗"],
+  tags: ["医疗", "研发", "金融", "教育", "行政"],
   create_time: "2026-01-23T12:00:00",
   update_time: "2026-02-04T09:30:00",
   current_version_no: 2,
@@ -95,8 +81,6 @@ const publishedAgent = {
 function renderCard(agent: Agent) {
   const callbacks = {
     onOpen: vi.fn(),
-    onConfigure: vi.fn(),
-    onPublish: vi.fn(),
     onManageVersions: vi.fn(),
   };
   render(<AgentListCard agent={agent} {...callbacks} />);
@@ -112,6 +96,10 @@ describe("[AGENT-LIST-D1-002] measured Agent card metadata and callbacks", () =>
     ).toBeInTheDocument();
     expect(screen.getByText(publishedAgent.description)).toBeInTheDocument();
     expect(screen.getByText("医疗")).toBeInTheDocument();
+    expect(screen.getByText("研发")).toBeInTheDocument();
+    expect(screen.getByText("金融")).toBeInTheDocument();
+    expect(screen.getByText("+2")).toHaveAttribute("title", "教育, 行政");
+    expect(screen.queryByText("教育")).not.toBeInTheDocument();
     expect(screen.getByText("更新于2026-02-04")).toBeInTheDocument();
     expect(screen.queryByText("创建于2026-01-23")).not.toBeInTheDocument();
     expect(screen.getByTestId("agent-card-status")).toHaveTextContent("已上线");
@@ -141,10 +129,7 @@ describe("[AGENT-LIST-D1-002] measured Agent card metadata and callbacks", () =>
     expect(screen.getByTestId("agent-card-status")).toHaveTextContent("未上线");
     expect(screen.queryByText("医疗")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "更多" }));
-    const publish = screen.getByRole("button", { name: "发布" });
-    expect(publish).toBeDisabled();
-    fireEvent.click(publish);
-    expect(callbacks.onPublish).not.toHaveBeenCalled();
+    expect(screen.queryByRole("button", { name: "发布" })).toBeNull();
     expect(screen.getByRole("button", { name: "更多" })).toHaveAttribute(
       "data-read-only",
       "true",
@@ -179,15 +164,10 @@ describe("[AGENT-LIST-D1-002] measured Agent card metadata and callbacks", () =>
 
     fireEvent.click(screen.getByRole("button", { name: "健康小助手" }));
     expect(callbacks.onOpen).toHaveBeenCalledExactlyOnceWith(publishedAgent);
-    expect(callbacks.onConfigure).not.toHaveBeenCalled();
-    expect(callbacks.onPublish).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole("button", { name: "更多" }));
-    fireEvent.click(screen.getByRole("button", { name: "配置" }));
-    fireEvent.click(screen.getByRole("button", { name: "发布" }));
+    expect(screen.queryByRole("button", { name: "配置" })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "版本管理" }));
-    expect(callbacks.onConfigure).toHaveBeenCalledExactlyOnceWith(42);
-    expect(callbacks.onPublish).toHaveBeenCalledExactlyOnceWith(42);
     expect(callbacks.onManageVersions).toHaveBeenCalledExactlyOnceWith(42);
   });
 });

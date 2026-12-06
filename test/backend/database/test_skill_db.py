@@ -76,14 +76,16 @@ client_mock.db_client = MagicMock()
 client_mock.get_db_session = MagicMock()
 client_mock.as_dict = MagicMock()
 client_mock.filter_property = MagicMock()
-sys.modules['management.db.client'] = client_mock
+sys.modules['infrastructure.rdb.client'] = client_mock
+sys.modules["infrastructure.object_storage.client"] = sys.modules["infrastructure.rdb.client"]
 from test.common.database_stubs import install_serialization_stub
-install_serialization_stub(sys.modules["management.db.client"])
+install_serialization_stub(sys.modules["infrastructure.rdb.client"])
 from test.common.database_stubs import install_serialization_stub
-install_serialization_stub(sys.modules["management.db.client"])
-sys.modules['management.db.client'] = client_mock
+install_serialization_stub(sys.modules["infrastructure.rdb.client"])
+sys.modules['infrastructure.rdb.client'] = client_mock
+sys.modules["infrastructure.object_storage.client"] = sys.modules["infrastructure.rdb.client"]
 from test.common.database_stubs import install_serialization_stub
-install_serialization_stub(sys.modules["management.db.client"])
+install_serialization_stub(sys.modules["infrastructure.rdb.client"])
 
 db_models_mock = MagicMock()
 sys.modules['management.db.models'] = db_models_mock
@@ -97,7 +99,7 @@ utils_str_utils_mock.convert_string_to_list = (
     lambda items: [] if not items else [int(item.strip()) for item in items.split(",") if item.strip().isdigit()]
 )
 sys.modules['utils'] = MagicMock()
-sys.modules['gateway.authentication.auth'] = MagicMock()
+sys.modules['management.services.permission.identity.session'] = MagicMock()
 sys.modules['management.services.skill.params'] = utils_skill_params_mock
 sys.modules['management.utils.serialization'] = utils_str_utils_mock
 sys.modules['backend.utils'] = MagicMock()
@@ -105,6 +107,20 @@ sys.modules['management.services.skill.params'] = utils_skill_params_mock
 sys.modules['management.utils.serialization'] = utils_str_utils_mock
 
 from management.db.skill.repository import _params_value_for_db, _build_skill_update_values, _replace_skill_tool_relations, create_or_update_skill_by_skill_info, query_skill_instances_by_agent_id, query_enabled_skill_instances, query_skill_instance_by_id, search_skills_for_agent, delete_skills_by_agent_id, delete_skill_instances_by_skill_id, delete_skill_instances_by_tenant, list_skill_permission_summaries, list_skills, get_skill_by_name, get_skill_by_id, get_skill_by_id_global, create_skill, update_skill, update_skill_by_id, delete_skill, get_tool_names_by_ids, get_tool_ids_by_names, get_tool_names_by_skill_name, get_skill_with_tool_names, list_global_official_skills, check_skill_list_initialized, upsert_scanned_skills, _get_tool_ids, _to_dict
+
+
+def _system_config_snapshot(**changes):
+    from test.backend.configuration.helpers import system_config_snapshot
+
+    return system_config_snapshot(**changes)
+
+
+@pytest.fixture(autouse=True)
+def _default_system_configuration(monkeypatch):
+    monkeypatch.setattr(
+        "management.db.skill.repository.get_config_snapshot",
+        _system_config_snapshot,
+    )
 
 
 class MockSkillInstance:
@@ -210,6 +226,17 @@ class TestParamsValueForDb:
         }
         result = _params_value_for_db(input_data)
         assert "outer" in result
+
+
+@pytest.fixture(autouse=True)
+def isolated_denylist_policy(monkeypatch):
+    """Keep the database unit's stubbed ORM independent of the policy service."""
+    from management.db.skill import repository
+    from management.services.configuration import resource_denylist
+
+    monkeypatch.setattr(repository, "select", lambda *args: MagicMock())
+    monkeypatch.setattr(repository, "or_", lambda *args: MagicMock())
+    monkeypatch.setattr(resource_denylist, "require_skill_allowed", MagicMock())
 
 
 # ===== create_or_update_skill_by_skill_info Tests =====
@@ -1137,8 +1164,8 @@ class TestListSkills:
         monkeypatch.setattr(
             "management.db.skill.repository.get_db_session", lambda: mock_ctx)
         monkeypatch.setattr(
-            "management.db.skill.repository._get_tool_ids",
-            lambda s, skill_id: [1, 2] if skill_id == 1 else []
+            "management.db.skill.repository._get_tool_ids_by_skill_ids",
+            lambda s, skill_ids: {1: [1, 2], 2: []}
         )
 
         result = list_skills('tenant1')
@@ -1322,7 +1349,10 @@ class TestCreateSkill:
         """Creating a Skill at the tenant quota returns structured limit details."""
         session, query = mock_session
         query.filter.return_value.count.return_value = 1
-        monkeypatch.setattr("management.db.skill.repository.MAX_SKILLS_PER_TENANT", 1)
+        monkeypatch.setattr(
+            "management.db.skill.repository.get_config_snapshot",
+            lambda: _system_config_snapshot(MAX_SKILLS_PER_TENANT=1),
+        )
 
         mock_ctx = MagicMock()
         mock_ctx.__enter__.return_value = session
@@ -1823,6 +1853,7 @@ class TestDeleteSkill:
         mock_first = MagicMock()
         mock_first.return_value = None
         mock_filter = MagicMock()
+        mock_filter.with_for_update.return_value = mock_filter
         mock_filter.first = mock_first
         query.filter.return_value = mock_filter
 
@@ -1846,6 +1877,7 @@ class TestDeleteSkill:
         mock_first = MagicMock()
         mock_first.return_value = skill_to_delete
         mock_filter = MagicMock()
+        mock_filter.with_for_update.return_value = mock_filter
         mock_filter.first = mock_first
         query.filter.return_value = mock_filter
 
@@ -1857,14 +1889,19 @@ class TestDeleteSkill:
         mock_ctx.__exit__.return_value = None
         monkeypatch.setattr(
             "management.db.skill.repository.get_db_session", lambda: mock_ctx)
-        session.commit = MagicMock()
+        retire = MagicMock()
+        monkeypatch.setattr("management.db.skill.repository.retire_inactive_skill_listings", retire)
 
         result = delete_skill('to_delete', 'tenant1', updated_by='deleter1')
 
         assert result is True
         assert skill_to_delete.delete_flag == 'Y'
         assert skill_to_delete.updated_by == 'deleter1'
-        session.commit.assert_called()
+        mock_filter.with_for_update.assert_called_once()
+        retire.assert_called_once_with(
+            5, 'tenant1', user_id='deleter1', db_session=session, include_pending_review=True
+        )
+        session.commit.assert_not_called()
 
     def test_delete_skill_without_updated_by(self, monkeypatch, mock_session):
         """Test deleting a skill without specifying updated_by."""
@@ -1875,6 +1912,7 @@ class TestDeleteSkill:
         mock_first = MagicMock()
         mock_first.return_value = skill_to_delete
         mock_filter = MagicMock()
+        mock_filter.with_for_update.return_value = mock_filter
         mock_filter.first = mock_first
         query.filter.return_value = mock_filter
 
@@ -1886,11 +1924,15 @@ class TestDeleteSkill:
         mock_ctx.__exit__.return_value = None
         monkeypatch.setattr(
             "management.db.skill.repository.get_db_session", lambda: mock_ctx)
-        session.commit = MagicMock()
+        retire = MagicMock()
+        monkeypatch.setattr("management.db.skill.repository.retire_inactive_skill_listings", retire)
 
         result = delete_skill('to_delete', 'tenant1')
 
         assert result is True
+        retire.assert_called_once_with(
+            5, 'tenant1', user_id=None, db_session=session, include_pending_review=True
+        )
 
     def test_delete_skill_already_deleted(self, monkeypatch, mock_session):
         """Test deleting a skill that is already deleted returns False."""
@@ -1899,6 +1941,7 @@ class TestDeleteSkill:
         mock_first = MagicMock()
         mock_first.return_value = None
         mock_filter = MagicMock()
+        mock_filter.with_for_update.return_value = mock_filter
         mock_filter.first = mock_first
         query.filter.return_value = mock_filter
 

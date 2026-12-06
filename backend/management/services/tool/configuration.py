@@ -12,13 +12,13 @@ from urllib.parse import urljoin
 
 import jsonref
 import requests
-from contracts.constants.environment import AIDP_API_KEY, AIDP_SERVER_URL, AIDP_TENANT_ID, DATA_PROCESS_SERVICE, LOCAL_MCP_SERVER, MCP_MANAGEMENT_API, MCP_REQUEST_TIMEOUT_SECONDS, RUNTIME_MCP_TOOL_TIMEOUT_SECONDS, TOKEN
+from contracts.constants.environment import AIDP_API_KEY, AIDP_SERVER_URL, AIDP_TENANT_ID, DATA_PROCESS_SERVICE, LOCAL_MCP_SERVER, MCP_MANAGEMENT_API
 from contracts.errors.messages import ErrorMessage
 from contracts.errors.exceptions import AgentDraftEditError, MCPConnectionError, NotFoundException, ResourceBindingError, ToolExecutionException, ValidationError
 from contracts.tool import ToolInfo, ToolInstanceInfoRequest, ToolSourceEnum, ToolValidateRequest
 from contracts.constants.constants import SYSTEM_MANAGED_TOOL_NAMES
 from contracts.constants.constants import TOOL_PARAM_CONSTRAINT_KEYS, TOOL_PARAM_CONSTRAINT_RULES
-from management.db.client import minio_client
+from infrastructure.object_storage.client import minio_client
 from management.db.knowledge_base.repository import get_knowledge_name_map_by_index_names
 from management.db.tool.outer_api import delete_openapi_service as db_delete_openapi_service
 from management.db.tool.outer_api import query_openapi_services_by_tenant, upsert_openapi_service
@@ -27,7 +27,7 @@ from management.db.tool.repository import check_tool_list_initialized, create_or
 from management.db.identity.user_tenant import get_user_email_map
 from fastmcp import Client
 from fastmcp.client.transports import SSETransport, StreamableHttpTransport
-from infrastructure.http.client import create_httpx_client
+from backend.http.client import create_httpx_client
 from management.services.agent.authorization import require_agent_draft_edit
 from management.services.file.service import validate_urls_access
 from management.services.knowledge_base.service import (
@@ -49,6 +49,8 @@ from management.services.tool.common import (
 from management.services.tool.langchain import discover_langchain_modules
 from mcpadapt.smolagents_adapter import _sanitize_function_name
 from nexent.core.concurrency import run_blocking
+from nexent.core.ext_components.aidp.constants import AIDP_SEARCH_TOOL_NAMES
+from nexent.core.ext_components.aidp.retrieval_config import prepare_config
 from nexent.monitor import set_monitoring_context, set_monitoring_operation
 from pydantic_core import PydanticUndefined
 
@@ -188,6 +190,17 @@ def _validate_tool_param_ranges(tool_id: int, params: Dict[str, Any]):
         )
 
 
+def prepare_tool_params(tool, params):
+    """Prepare submitted tool parameters once before persistence."""
+    if tool["name"] in AIDP_SEARCH_TOOL_NAMES:
+        try:
+            return {**params, **prepare_config(params, {})}
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+    _validate_tool_param_ranges(tool["tool_id"], params)
+    return params
+
+
 def update_tool_info_impl(
     tool_info: ToolInstanceInfoRequest, tenant_id: str, user_id: str
 ):
@@ -300,10 +313,7 @@ def update_tool_info_impl(
             raise ValidationError("Invalid DeepSeek Search configuration; check the key and parameter ranges.") from None
         tool_info.params = params
 
-    _validate_tool_param_ranges(
-        tool_info.tool_id,
-        dict(getattr(tool_info, "params", None) or {}),
-    )
+    tool_info.params = prepare_tool_params(tool, tool_info.params)
 
     tool_instance = create_or_update_tool_by_tool_info(
         tool_info, tenant_id, user_id, version_no=version_no
@@ -398,6 +408,9 @@ async def list_all_tools(tenant_id: str, labels: Optional[List[str]] = None):
     else:
         tools_info = query_all_tools(tenant_id)
 
+    from management.services.configuration.resource_denylist import load_tool_denylist
+
+    denylist = load_tool_denylist(tenant_id) if tools_info else None
     updated_by_email_map = get_user_email_map(
         [tool.get("updated_by", "") for tool in tools_info]
     )
@@ -484,6 +497,7 @@ async def list_all_tools(tenant_id: str, labels: Optional[List[str]] = None):
             "inputs": inputs_str,
             "category": tool.get("category"),
             "labels": tool.get("labels", []),
+            "blocked_by_denylist": denylist.blocks(tool_name, tool.get("tool_id")) if denylist else False,
             "is_user_selectable": _get_user_selectability(
                 tool_name,
                 tool.get("is_user_selectable", True),

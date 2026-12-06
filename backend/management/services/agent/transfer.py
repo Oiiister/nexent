@@ -18,7 +18,7 @@ from typing import Dict, List, Optional
 from nexent.core.agent_names import validate_agent_name
 
 from management.services.agent.preparation.tools import create_tool_config_list
-from contracts.constants.constants import MODEL_CONFIG_MAPPING
+from contracts.constants.constants import LANGUAGE, MODEL_CONFIG_MAPPING
 from contracts.errors.exceptions import ForbiddenError, SkillDuplicateError
 from contracts.agent import ExportAndImportAgentInfo, ExportAndImportDataFormat, MCPInfo
 from contracts.skill import SkillInstanceInfoRequest, SkillResolution, SkillZipEntry
@@ -37,7 +37,7 @@ from management.services.skill.service import SkillService
 from management.services.agent.versions import publish_version_impl
 from contracts.authentication import AuthenticatedIdentity
 from management.services.configuration.tenant.settings import tenant_config_manager
-from management.services.skill.naming import generate_available_copy_skill_name
+from management.services.skill.naming import build_skill_import_conflicts
 from management.utils.serialization import convert_list_to_string
 
 logger = logging.getLogger(__name__)
@@ -431,6 +431,7 @@ async def export_agent_by_agent_id(
         )
 
     agent_info = ExportAndImportAgentInfo(
+        enable_context_manager=bool(agent_info.get("enable_context_manager", True)),
         agent_id=agent_id,
         tenant_id=agent_info["tenant_id"],
         name=agent_info["name"],
@@ -442,6 +443,10 @@ async def export_agent_by_agent_id(
         is_main_agent=agent_info.get("is_main_agent", True),
         provide_run_summary=agent_info["provide_run_summary"],
         allow_chat_metadata=agent_info.get("allow_chat_metadata", False),
+        allow_mcp_header_passthrough=agent_info.get(
+            "allow_mcp_header_passthrough", False
+        ),
+        enable_memory=agent_info.get("enable_memory") is not False,
         enable_protocol_repair_retry=agent_info.get("enable_protocol_repair_retry")
         is True,
         verification_config=agent_info.get("verification_config"),
@@ -606,6 +611,7 @@ async def import_agent_by_agent_id(
     user_group_ids = _get_user_group_ids(user_id, tenant_id)
     new_agent = create_agent(
         agent_info={
+            "enable_context_manager": import_agent_info.enable_context_manager,
             "name": agent_names["name"],
             "display_name": agent_names["display_name"],
             "description": import_agent_info.description,
@@ -620,6 +626,10 @@ async def import_agent_by_agent_id(
             "is_main_agent": getattr(import_agent_info, "is_main_agent", True),
             "provide_run_summary": import_agent_info.provide_run_summary,
             "allow_chat_metadata": import_agent_info.allow_chat_metadata,
+            "allow_mcp_header_passthrough": getattr(
+                import_agent_info, "allow_mcp_header_passthrough", False
+            ),
+            "enable_memory": getattr(import_agent_info, "enable_memory", True),
             "enable_protocol_repair_retry": getattr(
                 import_agent_info, "enable_protocol_repair_retry", False
             ),
@@ -721,6 +731,8 @@ async def import_agent_with_skills_impl(
     force_import: bool = False,
     skill_resolutions: Optional[List[SkillResolution]] = None,
     resolve_name_conflicts: bool = False,
+    *,
+    language: str = LANGUAGE["ZH"],
 ):
     """Import an agent with skills bundled from a ZIP export.
 
@@ -759,6 +771,7 @@ async def import_agent_with_skills_impl(
     skill_conflicts = build_skill_import_conflicts(
         list(skill_name_to_zip_base64),
         existing_skill_names,
+        language=language,
     )
     duplicate_names = [conflict["skill_name"] for conflict in skill_conflicts]
     resolutions_by_name = {
@@ -848,36 +861,11 @@ async def import_agent_with_skills_impl(
     return agent_id_mapping
 
 
-def build_skill_import_conflicts(
-    skill_names: List[str],
-    existing_skill_names: set[str],
-) -> List[Dict[str, str]]:
-    """Build duplicate skill resolutions without creating any data."""
-    ordered_skill_names = list(dict.fromkeys(skill_names))
-    unavailable_names = existing_skill_names | set(ordered_skill_names)
-    conflicts: List[Dict[str, str]] = []
-
-    for skill_name in ordered_skill_names:
-        if skill_name not in existing_skill_names:
-            continue
-        suggested_name = generate_available_copy_skill_name(
-            skill_name,
-            unavailable_names,
-        )
-        unavailable_names.add(suggested_name)
-        conflicts.append(
-            {
-                "skill_name": skill_name,
-                "suggested_new_name": suggested_name,
-            }
-        )
-
-    return conflicts
-
-
 def check_skill_conflicts_impl(
     skill_names: List[str],
     identity: AuthenticatedIdentity,
+    *,
+    language: str = LANGUAGE["ZH"],
 ) -> List[Dict[str, str]]:
     """Check agent import skill names against the current tenant."""
     tenant_id = identity.tenant_id
@@ -886,4 +874,4 @@ def check_skill_conflicts_impl(
         for skill in skill_db.list_skills(tenant_id)
         if skill.get("name")
     }
-    return build_skill_import_conflicts(skill_names, existing_skill_names)
+    return build_skill_import_conflicts(skill_names, existing_skill_names, language=language)

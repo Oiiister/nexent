@@ -1,28 +1,32 @@
 # Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All rights reserved.
+import logging
 from contracts.errors.exceptions import NoInviteCodeException, IncorrectInviteCodeException, UserRegistrationException, AppException, UnauthorizedError, TenantResourceLimitError, ValidationError, tenant_resource_limit_error_payload
 from contracts.errors.codes import ErrorCode
-from gateway.authentication.auth import extract_bearer_token
-import logging
+from management.services.permission.identity.session import extract_bearer_token
 
-from dotenv import load_dotenv
-from fastapi import APIRouter, Header, Query, Request, HTTPException
-from fastapi.responses import JSONResponse
+import logging
 from http import HTTPStatus
 from typing import Optional
 
-from supabase_auth.errors import AuthApiError, AuthWeakPasswordError
+from contracts.errors.exceptions import AccountConflictError
+from dotenv import load_dotenv
+from fastapi import APIRouter, Header, HTTPException, Query, Request
+from fastapi.responses import JSONResponse, Response
 
 from contracts.constants.constants import ASSET_OWNER_SIGNUP_USE_OAUTH_DETAIL
-from contracts.identity import UserSignInRequest, UserSignUpRequest, UpdatePasswordRequest
-from contracts.errors.exceptions import NoInviteCodeException, IncorrectInviteCodeException, UserRegistrationException, AppException, UnauthorizedError, TenantResourceLimitError, ValidationError, tenant_resource_limit_error_payload
 from contracts.errors.codes import ErrorCode
 from management.services.permission.identity.cas import build_logout_url, CasAuthenticationError
-from gateway.authentication.auth import get_authorized_client, validate_token, get_session_by_authorization
+from management.services.permission.identity.session import validate_token, get_session_by_authorization, extract_session_id_from_authorization, get_current_user_context, get_current_user_id, extract_bearer_token
 from management.services.permission.identity.authentication import check_auth_service_health, signup_user_with_invitation, signin_user, refresh_user_token, get_user_info, create_token, list_tokens_by_user, delete_token, update_password, get_provider_username
 from management.services.permission.identity.users import delete_user_and_cleanup
 from management.services.monitor.audit import record_security_event
-from gateway.authentication.auth import extract_session_id_from_authorization, get_current_user_context, get_current_user_id
-
+from contracts.errors.exceptions import AccountConflictError, AppException, IncorrectInviteCodeException, NoInviteCodeException, TenantResourceLimitError, UnauthorizedError, UserRegistrationException, ValidationError, tenant_resource_limit_error_payload
+from contracts.identity import UpdatePasswordRequest, UserSignInRequest, UserSignUpRequest
+from contracts.roles import has_any_role
+from management.db.identity.cas_session import revoke_cas_session_by_session_id
+from management.db.identity.local_session import revoke_local_session
+from management.services.permission.identity.local_session import InvalidRefreshRequestId, RefreshConflict
+from gateway.identity.token_codec import is_local_session_id
 
 load_dotenv()
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -87,14 +91,14 @@ async def signup(request: UserSignUpRequest, http_request: Request):
             logging.warning(f"User registration rejected by validation: {detail}")
         raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=detail)
     except UserRegistrationException as e:
-        logging.error(f"User registration failed by registration service: {str(e)}")
-        raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail="REGISTRATION_SERVICE_ERROR")
-    except AuthWeakPasswordError as e:
-        logging.error(f"User registration failed by weak password: {str(e)}")
-        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="WEAK_PASSWORD")
-    except AuthApiError as e:
-        logging.error(f"User registration failed by auth error: {str(e)}")
+        logging.error(
+            f"User registration failed by registration service: {str(e)}")
+        raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+                            detail="REGISTRATION_SERVICE_ERROR")
+    except AccountConflictError:
         raise HTTPException(status_code=HTTPStatus.CONFLICT, detail="EMAIL_ALREADY_EXISTS")
+    except AppException:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail="WEAK_PASSWORD")
     except Exception as e:
         logging.error(f"User registration failed, unknown error: {str(e)}")
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail="UNKNOWN_ERROR")
@@ -107,14 +111,12 @@ async def signin(request: UserSignInRequest, http_request: Request):
         signin_content = await signin_user(email=request.email, password=request.password)
         signin_data = (signin_content or {}).get("data") or {}
         signin_user_info = signin_data.get("user") or {}
-        record_security_event(
-            "user_signin",
-            request=http_request,
-            user_id=signin_user_info.get("id"),
-            user_email=signin_user_info.get("email") or request.email,
-        )
-        return JSONResponse(status_code=HTTPStatus.OK, content=signin_content)
-    except AuthApiError as e:
+        record_security_event("user_signin", request=http_request,
+                              user_id=signin_user_info.get("id"),
+                              user_email=signin_user_info.get("email") or request.email)
+        return JSONResponse(status_code=HTTPStatus.OK,
+                            content=signin_content)
+    except UnauthorizedError as e:
         logging.error(f"User login failed: {str(e)}")
         raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail="Email or password error")
     except ValidationError as e:
@@ -133,19 +135,26 @@ async def user_refresh_token(request: Request):
         raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail="No authorization token provided")
     try:
         session_data = await request.json()
-        refresh_token = session_data.get("refresh_token")
+        refresh_token = session_data.get("refresh_token") if isinstance(session_data, dict) else None
         if not refresh_token:
             raise ValueError("No refresh token provided")
-        session_info = await refresh_user_token(extract_bearer_token(authorization), refresh_token)
-        return JSONResponse(
-            status_code=HTTPStatus.OK,
-            content={"message": "Token refresh successful", "data": {"session": session_info}},
+        session_info = await refresh_user_token(
+            extract_bearer_token(authorization), refresh_token, request.headers.get("X-Refresh-Request-Id"),
         )
-    except ValueError as e:
-        logging.error(f"Refresh token failed: {str(e)}")
+        if session_info is None:
+            return Response(status_code=HTTPStatus.NO_CONTENT)
+        return JSONResponse(status_code=HTTPStatus.OK,
+                            content={"message": "Token refresh successful", "data": {"session": session_info}})
+    except UnauthorizedError as e:
+        raise HTTPException(status_code=HTTPStatus.UNAUTHORIZED, detail=str(e))
+    except RefreshConflict as e:
+        raise HTTPException(status_code=HTTPStatus.CONFLICT, detail=str(e))
+    except InvalidRefreshRequestId:
+        raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail="Invalid refresh request identifier")
+    except ValueError:
         raise HTTPException(status_code=HTTPStatus.UNPROCESSABLE_ENTITY, detail="No refresh token provided")
     except Exception as e:
-        logging.error(f"Refresh token failed: {str(e)}")
+        logger.error("Refresh failed (%s)", type(e).__name__)
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail="Refresh token failed")
 
 
@@ -165,28 +174,25 @@ async def logout(request: Request):
             except Exception:
                 pass
         if authorization:
-            session_id = extract_session_id_from_authorization(authorization)
-            if session_id:
-                from management.db.identity.cas_session import revoke_cas_session_by_session_id
-
+            session_id = extract_session_id_from_authorization(authorization) if logout_user_id else None
+            if is_local_session_id(session_id):
+                revoke_local_session(session_id, logout_user_id)
+            elif session_id:
                 revoke_cas_session_by_session_id(session_id, actor="user")
                 try:
                     cas_logout_url = build_logout_url()
                 except CasAuthenticationError as cas_err:
                     logging.warning(f"CAS logout URL is unavailable: {str(cas_err)}")
-            client = get_authorized_client(authorization)
-            try:
-                client.auth.sign_out()
-            except Exception as signout_err:
-                # Ignore sign out errors to keep logout idempotent
-                logging.warning(f"Sign out encountered an error but will be ignored: {str(signout_err)}")
-        record_security_event(
-            "user_logout", request=request, user_id=logout_user_id, tenant_id=logout_tenant_id, session_id=session_id
-        )
-        return JSONResponse(
-            status_code=HTTPStatus.OK,
-            content={"message": "Logout successful", "data": {"cas_logout_url": cas_logout_url}},
-        )
+        record_security_event("user_logout", request=request,
+                              user_id=logout_user_id, tenant_id=logout_tenant_id,
+                              session_id=session_id)
+        return JSONResponse(status_code=HTTPStatus.OK,
+                            content={
+                                "message": "Logout successful",
+                                "data": {
+                                    "cas_logout_url": cas_logout_url
+                                }
+                            })
 
     except Exception as e:
         logging.error(f"User logout failed: {str(e)}")
@@ -232,7 +238,8 @@ async def get_user_information(request: Request):
         if not user_info:
             raise UnauthorizedError("User information not found")
 
-        is_cas_user = bool(extract_session_id_from_authorization(authorization))
+        session_id = extract_session_id_from_authorization(authorization)
+        is_cas_user = bool(session_id) and not is_local_session_id(session_id)
         user_info["user"]["auth_provider"] = "cas" if is_cas_user else "local"
         if is_cas_user:
             user_info["user"]["username"] = get_provider_username(user_id, "cas")
@@ -257,7 +264,7 @@ async def get_user_id(request: Request):
             status_code=HTTPStatus.OK, content={"message": "User not logged in", "data": {"user_id": None}}
         )
     try:
-        # Use the unified token validation function (validates signature via Supabase)
+        # Use the unified token validation function (validates the local JWT and active account)
         is_valid, user = validate_token(authorization)
         if is_valid and user:
             return JSONResponse(
@@ -281,7 +288,7 @@ async def revoke_user_account(request: Request):
 
     Notes:
     - Tenant admin (role=admin) is not allowed to be revoked via this endpoint.
-    - Idempotent: local deletions are soft deletes; Supabase deletion may already have occurred.
+    - Idempotent: local deletions are soft deletes; local identity may already be disabled.
     """
     authorization = request.headers.get("Authorization")
     if not authorization:
@@ -295,16 +302,13 @@ async def revoke_user_account(request: Request):
         if not is_valid or not user:
             raise UnauthorizedError("User not logged in or session invalid")
 
-        # Extract role from user metadata
-        user_role = "user"
-        if getattr(user, "user_metadata", None) and "role" in user.user_metadata:
-            user_role = user.user_metadata["role"]
+        # Resolve authoritative roles, including a non-primary ADMIN grant.
+        _, _, user_role = get_current_user_context(authorization)
 
         # Disallow admin revocation by this endpoint
-        if user_role == "admin":
-            raise HTTPException(
-                status_code=HTTPStatus.FORBIDDEN, detail="Admin account cannot be deleted via this endpoint"
-            )
+        if has_any_role(user_role, {'ADMIN','SU'}):
+            raise HTTPException(status_code=HTTPStatus.FORBIDDEN,
+                                detail="Admin account cannot be deleted via this endpoint")
 
         # Orchestrate revoke for regular user
         await delete_user_and_cleanup(user_id=user_id, tenant_id=tenant_id)
@@ -447,14 +451,19 @@ async def update_password_endpoint(
                 status_code=HTTPStatus.UNAUTHORIZED, detail="Unauthorized: missing user_id in JWT token"
             )
 
-        await update_password(
+        session = await update_password(
             user_id=str(user_id), old_password=request.old_password, new_password=request.new_password
         )
 
         logger.info(f"Password updated successfully for user {user_id}")
 
         record_security_event("password_update", request=http_request, user_id=user_id, tenant_id=tenant_id)
-        return JSONResponse(status_code=HTTPStatus.OK, content={"message": "Password updated successfully"})
+        # Mirror the signin envelope so the web proxy injects the replacement
+        # session cookies and the current client stays signed in.
+        return JSONResponse(
+            status_code=HTTPStatus.OK,
+            content={"message": "Password updated successfully", "data": {"session": session}},
+        )
 
     except UnauthorizedError as e:
         logger.warning(f"Password update unauthorized for user: {str(e)}")

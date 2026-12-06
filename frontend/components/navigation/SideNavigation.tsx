@@ -15,11 +15,14 @@ import Link from "next/link";
 import { Button, Tooltip } from "antd";
 import {
   Bell,
+  Activity,
+  Archive,
   BookOpen,
   Blocks,
   Bot,
   Building2,
   CalendarClock,
+  ClipboardCheck,
   Code,
   Database,
   Globe,
@@ -34,6 +37,7 @@ import {
   Zap,
 } from "lucide-react";
 
+import { hasRole, isOperationsOnly } from "@/lib/roles";
 import { AvatarDropdown } from "@/components/auth/avatarDropdown";
 import { useAuthorizationContext } from "@/components/providers/AuthorizationProvider";
 import { useAuthenticationContext } from "@/components/providers/AuthenticationProvider";
@@ -42,6 +46,7 @@ import { NotificationBell } from "@/components/navigation/NotificationBell";
 import { NavigationRailLabel } from "@/components/navigation/NavigationRailLabel";
 import { useGlobalConfigStore } from "@/stores/global";
 import { AUTH_EVENTS } from "@/const/auth";
+import { OPS_PAGES } from "@/const/navigationPages";
 import {
   useMarkAllNotificationsRead,
   useMarkNotificationRead,
@@ -50,8 +55,10 @@ import {
 import { getEffectiveRoutePath } from "@/lib/auth";
 import { authEvents } from "@/lib/authEvents";
 import { publicAsset } from "@/lib/publicAsset";
+import { getHomeLogo, getHomeTitle } from "@/lib/projectBranding";
 
 interface RouteConfig {
+  pageId?: string;
   path: string;
   Icon: ComponentType<{ className?: string }>;
   labelKey: string;
@@ -62,6 +69,20 @@ interface RouteConfig {
 }
 
 const ROUTE_CONFIG: RouteConfig[] = [
+  {
+    ...OPS_PAGES.dashboard,
+    Icon: LineChart,
+    labelKey: "ops.dashboard",
+    order: 12.5,
+    parentKey: null,
+  },
+  {
+    ...OPS_PAGES.configuration,
+    Icon: Settings,
+    labelKey: "ops.configuration",
+    order: 12.6,
+    parentKey: null,
+  },
   {
     path: "/",
     Icon: Home,
@@ -128,7 +149,7 @@ const ROUTE_CONFIG: RouteConfig[] = [
   },
   {
     path: "/evaluation",
-    Icon: LineChart,
+    Icon: ClipboardCheck,
     labelKey: "sidebar.agentEvaluation",
     order: 8,
     parentKey: "/agent-dev",
@@ -143,7 +164,7 @@ const ROUTE_CONFIG: RouteConfig[] = [
   },
   {
     path: "/agent-space",
-    Icon: Bot,
+    Icon: Archive,
     labelKey: "sidebar.agentSpace",
     order: 10,
     parentKey: "/resource-space",
@@ -163,6 +184,13 @@ const ROUTE_CONFIG: RouteConfig[] = [
     parentKey: "/resource-space",
   },
   {
+    path: "/observability",
+    Icon: Activity,
+    labelKey: "sidebar.observability",
+    order: 12.5,
+    parentKey: null,
+  },
+  {
     path: "/resource-manage",
     Icon: FolderCog,
     labelKey: "sidebar.resourceManage",
@@ -179,21 +207,21 @@ const ROUTE_CONFIG: RouteConfig[] = [
 ];
 
 const RAIL_ITEM_CLASS =
-  "group flex h-11 w-full shrink-0 cursor-pointer items-center overflow-hidden rounded-lg border-0 bg-transparent p-0 pr-2 text-left text-[var(--navigation-muted)] transition-colors duration-150 ease-out hover:bg-[var(--navigation-hover)] hover:text-[var(--navigation-foreground)] focus-visible:text-[var(--navigation-foreground)]";
+  "group flex h-11 w-full shrink-0 cursor-pointer items-center overflow-hidden rounded-none border-0 bg-transparent p-0 pr-2 text-left text-[var(--navigation-muted)] transition-colors duration-150 ease-out hover:bg-[var(--navigation-hover)] hover:text-[var(--navigation-foreground)] focus-visible:text-[var(--navigation-foreground)]";
 const RAIL_ICON_CLASS = "h-5 w-5 shrink-0";
 const SELECTED_ITEM_CLASS = "!bg-[var(--navigation-selected)]";
 const ROUTE_PREFETCH_DELAY_MS = 50;
 
 function isRouteAccessible(
   route: RouteConfig,
-  accessibleRoutes: string[],
+  canAccessRoute: (route: string) => boolean,
   enableAgentWorkbench: boolean
 ) {
   if (route.path === "/workbench" && !enableAgentWorkbench) {
     return false;
   }
 
-  return accessibleRoutes.includes(route.path);
+  return canAccessRoute(route.path);
 }
 
 interface SideNavigationProps {
@@ -208,7 +236,7 @@ export function SideNavigation({
   isNavigating = false,
 }: SideNavigationProps = {}) {
   const { t } = useTranslation("common");
-  const { accessibleRoutes } = useAuthorizationContext();
+  const { accessibleRoutes, user, canAccessRoute } = useAuthorizationContext();
   const { isAuthenticated, openAuthPromptModal } = useAuthenticationContext();
   const { isSpeedMode, enableAgentWorkbench, hideHomePage } = useDeployment();
   const router = useRouter();
@@ -217,6 +245,8 @@ export function SideNavigation({
   const locale = params.locale === "en" ? "en" : "zh";
   const { config } = useGlobalConfigStore();
   const [expanded, setExpanded] = useState(false);
+  const brandTitle = getHomeTitle(config);
+  const logoOnly = !brandTitle;
   const [pinned, setPinned] = useState(false);
   const suppressExpansion = useRef(false);
   const hovered = useRef(false);
@@ -271,7 +301,9 @@ export function SideNavigation({
     unreadCount,
     items,
     isLoading: isNotificationsLoading,
-  } = useNotifications(!isSpeedMode && isAuthenticated);
+  } = useNotifications(
+    !isSpeedMode && isAuthenticated && !isOperationsOnly(user)
+  );
   const markNotificationReadMutation = useMarkNotificationRead();
   const markAllNotificationsReadMutation = useMarkAllNotificationsRead();
 
@@ -327,10 +359,17 @@ export function SideNavigation({
     return ROUTE_CONFIG.filter(
       (route) =>
         !route.isSection &&
+        (route.path !== "/observability" || hasRole(user, "OPS", "SU")) &&
         !(route.path === "/" && hideHomePage) &&
-        isRouteAccessible(route, accessibleRoutes, enableAgentWorkbench)
+        isRouteAccessible(route, canAccessRoute, enableAgentWorkbench)
     ).sort((a, b) => a.order - b.order);
-  }, [accessibleRoutes, enableAgentWorkbench, hideHomePage]);
+  }, [
+    accessibleRoutes,
+    canAccessRoute,
+    enableAgentWorkbench,
+    hideHomePage,
+    user,
+  ]);
 
   const getRouteNavigationPath = (route: RouteConfig) => {
     const routePath = route.navigationPath || route.path;
@@ -377,42 +416,43 @@ export function SideNavigation({
     else router.push(navigationPath);
   };
 
-  const notificationAction = isSpeedMode ? null : isAuthenticated ? (
-    <NotificationBell
-      rail
-      expanded={expanded}
-      onOpenChange={(open) => handlePopupChange("notification", open)}
-      unreadCount={unreadCount}
-      items={items}
-      isLoading={isNotificationsLoading}
-      isMarkingAllRead={markAllNotificationsReadMutation.isPending}
-      onMarkRead={async (receiverId) => {
-        await markNotificationReadMutation.mutateAsync(receiverId);
-      }}
-      onMarkAllRead={async () => {
-        await markAllNotificationsReadMutation.mutateAsync();
-      }}
-    />
-  ) : (
-    <button
-      type="button"
-      aria-label={t("notifications.bell.label")}
-      className={RAIL_ITEM_CLASS}
-      onClick={() => {
-        if (!isAuthenticated && !isSpeedMode) {
-          openAuthPromptModal("/");
-        }
-      }}
-    >
-      <span className="flex h-11 w-12 shrink-0 items-center justify-center">
-        <Bell className={RAIL_ICON_CLASS} />
-      </span>
-      <NavigationRailLabel
+  const notificationAction =
+    isSpeedMode || isOperationsOnly(user) ? null : isAuthenticated ? (
+      <NotificationBell
+        rail
         expanded={expanded}
-        label={t("notifications.bell.label")}
+        onOpenChange={(open) => handlePopupChange("notification", open)}
+        unreadCount={unreadCount}
+        items={items}
+        isLoading={isNotificationsLoading}
+        isMarkingAllRead={markAllNotificationsReadMutation.isPending}
+        onMarkRead={async (receiverId) => {
+          await markNotificationReadMutation.mutateAsync(receiverId);
+        }}
+        onMarkAllRead={async () => {
+          await markAllNotificationsReadMutation.mutateAsync();
+        }}
       />
-    </button>
-  );
+    ) : (
+      <button
+        type="button"
+        aria-label={t("notifications.bell.label")}
+        className={RAIL_ITEM_CLASS}
+        onClick={() => {
+          if (!isAuthenticated && !isSpeedMode) {
+            openAuthPromptModal("/");
+          }
+        }}
+      >
+        <span className="flex h-11 w-12 shrink-0 items-center justify-center">
+          <Bell className={RAIL_ICON_CLASS} />
+        </span>
+        <NavigationRailLabel
+          expanded={expanded}
+          label={t("notifications.bell.label")}
+        />
+      </button>
+    );
 
   return (
     <div
@@ -448,20 +488,37 @@ export function SideNavigation({
         <Link
           href="/"
           aria-label={t("sidebar.homePage")}
-          className="flex h-12 min-w-0 flex-1 items-center overflow-hidden rounded-[4px] pr-2"
+          className={`flex h-12 min-w-0 flex-1 items-center overflow-hidden rounded-none ${expanded ? "pr-2" : ""}`}
         >
-          <span className="flex h-12 w-12 shrink-0 items-center justify-center">
+          <span
+            className={
+              logoOnly
+                ? "flex h-12 w-40 shrink-0 items-center justify-start"
+                : "flex h-12 w-12 shrink-0 items-center justify-center"
+            }
+          >
             <img
-              src={publicAsset("/modelengine-logo.png")}
+              src={getHomeLogo(config)}
               alt="logo"
-              className="h-10 w-10 object-contain"
+              onError={(event) => {
+                const fallback = publicAsset("/modelengine-logo.png");
+                if (event.currentTarget.getAttribute("src") !== fallback)
+                  event.currentTarget.src = fallback;
+              }}
+              className={
+                logoOnly
+                  ? "h-10 w-full translate-x-0.5 object-contain object-left"
+                  : "h-10 w-10 translate-x-0.5 object-contain"
+              }
             />
           </span>
-          <NavigationRailLabel
-            expanded={expanded}
-            label={config.productName || "Nexent"}
-            variant="title"
-          />
+          {brandTitle && (
+            <NavigationRailLabel
+              expanded={expanded}
+              label={brandTitle}
+              variant="title"
+            />
+          )}
         </Link>
         {expanded && (
           <Tooltip title={t(pinned ? "sidebar.unpin" : "sidebar.pin")}>

@@ -2,25 +2,24 @@
 
 """Skill instance and skill info database operations."""
 
-from contracts.errors.codes import ErrorCode
-from contracts.errors.exceptions import AppException
-from management.utils.skill_params import strip_params_comments_for_db
-from contracts.constants.constants import SKILL_DESCRIPTION_MAX_LENGTH
 import json
 import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import or_, update as sa_update
+from sqlalchemy import or_, select, update as sa_update
+from sqlalchemy.orm import defer
 
-from management.db.client import get_db_session
-from management.utils.orm import filter_property, as_dict
-from management.db.models import SkillInfo, SkillToolRelation, SkillInstance, ToolInfo
-from contracts.constants.environment import MAX_SKILLS_PER_TENANT
+from infrastructure.system_configuration.runtime import get_config_snapshot
+from contracts.constants.constants import ASSET_OWNER_TENANT_ID, SKILL_DESCRIPTION_MAX_LENGTH
 from contracts.errors.codes import ErrorCode
 from contracts.errors.exceptions import AppException
-from management.utils.skill_params import strip_params_comments_for_db
+from infrastructure.rdb.client import get_db_session
+from management.db.models import SkillInfo, SkillToolRelation, SkillInstance, ToolInfo
+from management.db.skill.catalog import retire_inactive_skill_listings
+from infrastructure.rdb.orm import filter_property, as_dict
 from management.utils.serialization import convert_list_to_string, convert_string_to_list
+from management.utils.skill_params import strip_params_comments_for_db
 
 logger = logging.getLogger(__name__)
 
@@ -58,14 +57,15 @@ def _raise_if_skill_limit_reached(session, tenant_id: str, additional_count: int
     )
     # Lightweight test doubles may not implement count(); production SQLAlchemy
     # sessions always return an integer.
-    if isinstance(current_count, int) and current_count + additional_count > MAX_SKILLS_PER_TENANT:
+    limit = get_config_snapshot().get("MAX_SKILLS_PER_TENANT")
+    if isinstance(current_count, int) and current_count + additional_count > limit:
         raise AppException(
             ErrorCode.TENANT_RESOURCE_EXCEEDED,
-            f"Tenant skill limit reached: maximum {MAX_SKILLS_PER_TENANT} skills per tenant",
+            f"Tenant skill limit reached: maximum {limit} skills per tenant",
             details={
                 "resource": "skills",
                 "scope": "tenant",
-                "limit": MAX_SKILLS_PER_TENANT,
+                "limit": limit,
                 "current_count": current_count,
             },
         )
@@ -113,6 +113,18 @@ def create_or_update_skill_by_skill_info(
         )
         skill_instance = query.first()
 
+        if not allow_system and version_no == 0 and skill_info_dict.get("enabled", True) and (
+            skill_instance is None or not skill_instance.enabled
+        ):
+            from management.services.configuration.resource_denylist import require_skill_allowed
+
+            skill_name = session.scalar(select(SkillInfo.skill_name).where(
+                SkillInfo.skill_id == skill_info_dict.get("skill_id"),
+                SkillInfo.delete_flag != "Y",
+                or_(SkillInfo.tenant_id == tenant_id, SkillInfo.tenant_id.is_(None)),
+            ))
+            require_skill_allowed(tenant_id, skill_name, skill_info_dict.get("skill_id"), session=session)
+
         if skill_instance:
             for key, value in skill_info_dict.items():
                 if hasattr(skill_instance, key):
@@ -126,9 +138,9 @@ def create_or_update_skill_by_skill_info(
         return as_dict(skill_instance)
 
 
-def query_skill_instances_by_agent_id(agent_id: int, tenant_id: str, version_no: int = 0):
+def query_skill_instances_by_agent_id(agent_id: int, tenant_id: str, version_no: int = 0, *, db_session=None):
     """Query all SkillInstance for an agent (regardless of enabled status)."""
-    with get_db_session() as session:
+    with get_db_session(db_session) if db_session is not None else get_db_session() as session:
         query = session.query(SkillInstance).filter(
             SkillInstance.tenant_id == tenant_id,
             SkillInstance.agent_id == agent_id,
@@ -137,6 +149,19 @@ def query_skill_instances_by_agent_id(agent_id: int, tenant_id: str, version_no:
         )
         skill_instances = query.all()
         return [as_dict(skill_instance) for skill_instance in skill_instances]
+
+
+def query_skill_names_by_ids(tenant_id: str, skill_ids: list[int]) -> list[dict]:
+    """Read only binding policy identities, including shared skill definitions."""
+    if not skill_ids:
+        return []
+    with get_db_session() as session:
+        return [dict(row) for row in session.execute(select(
+            SkillInfo.skill_id, SkillInfo.skill_name.label("name"),
+        ).where(
+            SkillInfo.skill_id.in_(skill_ids), SkillInfo.delete_flag != "Y",
+            or_(SkillInfo.tenant_id == tenant_id, SkillInfo.tenant_id.is_(None)),
+        )).mappings()]
 
 
 def get_valid_skill_ids(tenant_id: str, skill_ids: List[int]) -> set:
@@ -207,7 +232,7 @@ def search_skills_for_agent(agent_id: int, tenant_id: str, version_no: int = 0):
     with get_db_session() as session:
         query = session.query(SkillInstance).filter(
             SkillInstance.agent_id == agent_id,
-            SkillInstance.tenant_id == tenant_id,
+            SkillInstance.tenant_id.in_((tenant_id, ASSET_OWNER_TENANT_ID)),
             SkillInstance.version_no == version_no,
             SkillInstance.delete_flag != "Y",
             SkillInstance.enabled,
@@ -283,6 +308,25 @@ def _get_tool_ids(session, skill_id: int) -> List[int]:
     return [r.tool_id for r in relations]
 
 
+def _get_tool_ids_by_skill_ids(session, skill_ids: list[int]) -> dict[int, list[int]]:
+    """Batch the same relation rows used by the single-skill lookup."""
+    if not skill_ids:
+        return {}
+    relations = session.query(SkillToolRelation).filter(SkillToolRelation.skill_id.in_(skill_ids)).all()
+    result = {skill_id: [] for skill_id in skill_ids}
+    for relation in relations:
+        result[relation.skill_id].append(relation.tool_id)
+    return result
+
+
+def get_tool_ids_by_skill_ids(skill_ids: list[int]) -> dict[int, list[int]]:
+    """Fetch relations only for skills already selected by the caller."""
+    if not skill_ids:
+        return {}
+    with get_db_session() as session:
+        return _get_tool_ids_by_skill_ids(session, skill_ids)
+
+
 def _build_skill_update_values(
     skill_data: Dict[str, Any],
     updated_by: Optional[str],
@@ -331,7 +375,7 @@ def _replace_skill_tool_relations(
         )
 
 
-def _to_dict(skill: SkillInfo) -> Dict[str, Any]:
+def _to_dict(skill: SkillInfo, *, include_content: bool = True) -> Dict[str, Any]:
     """Convert SkillInfo to dict."""
     return {
         "skill_id": skill.skill_id,
@@ -339,7 +383,7 @@ def _to_dict(skill: SkillInfo) -> Dict[str, Any]:
         "tenant_id": skill.tenant_id,
         "description": skill.skill_description,
         "tags": _normalize_skill_tags(skill.skill_tags),
-        "content": skill.skill_content or "",
+        **({"content": skill.skill_content or ""} if include_content else {}),
         "config_schemas": skill.config_schemas,
         "config_values": skill.config_values,
         "source": skill.source,
@@ -361,28 +405,49 @@ def _normalize_skill_tags(tags: Any) -> List[str]:
     return []
 
 
-def list_skills(tenant_id: str) -> List[Dict[str, Any]]:
+def list_skills(
+    tenant_id: str, *, include_tool_ids: bool = True, include_content: bool = True
+) -> List[Dict[str, Any]]:
     """List all skills for a tenant from database.
 
     Args:
         tenant_id: Tenant ID for filtering skills
+        include_tool_ids: Include the batched tool relations.
+        include_content: Load and return skill bodies; retained by default for internal callers.
     """
     with get_db_session() as session:
-        skills = (
+        query = (
             session.query(SkillInfo)
             .filter(SkillInfo.tenant_id == tenant_id, SkillInfo.delete_flag != "Y")
             .order_by(
                 SkillInfo.create_time.desc(),
                 SkillInfo.skill_id.desc(),
             )
-            .all()
         )
+        if not include_content:
+            query = query.options(defer(SkillInfo.skill_content, raiseload=True))
+        skills = query.all()
+        tool_ids = _get_tool_ids_by_skill_ids(session, [s.skill_id for s in skills]) if include_tool_ids else {}
         results = []
         for s in skills:
-            result = _to_dict(s)
-            result["tool_ids"] = _get_tool_ids(session, s.skill_id)
+            result = _to_dict(s, include_content=include_content)
+            if include_tool_ids:
+                result["tool_ids"] = tool_ids.get(s.skill_id, [])
             results.append(result)
         return results
+
+
+def list_skill_mount_summaries(tenant_id: str) -> List[Dict[str, Any]]:
+    """Read mount metadata without loading Skill bodies or tool relations."""
+    with get_db_session() as session:
+        skills = (
+            session.query(SkillInfo)
+            .options(defer(SkillInfo.skill_content))
+            .filter(SkillInfo.tenant_id == tenant_id, SkillInfo.delete_flag != "Y")
+            .order_by(SkillInfo.create_time.desc(), SkillInfo.skill_id.desc())
+            .all()
+        )
+        return [_to_dict(skill, include_content=False) for skill in skills]
 
 
 def list_skill_permission_summaries(tenant_id: str) -> List[Dict[str, Any]]:
@@ -730,6 +795,7 @@ def delete_skill(skill_name: str, tenant_id: str, updated_by: Optional[str] = No
         skill = (
             session.query(SkillInfo)
             .filter(SkillInfo.skill_name == skill_name, SkillInfo.tenant_id == tenant_id, SkillInfo.delete_flag != "Y")
+            .with_for_update()
             .first()
         )
 
@@ -746,7 +812,9 @@ def delete_skill(skill_name: str, tenant_id: str, updated_by: Optional[str] = No
             SkillInstance.skill_id == skill_id, SkillInstance.delete_flag != "Y"
         ).update({SkillInstance.delete_flag: "Y", "updated_by": updated_by})
 
-        session.commit()
+        retire_inactive_skill_listings(
+            skill_id, tenant_id, user_id=updated_by, db_session=session, include_pending_review=True
+        )
         return True
 
 

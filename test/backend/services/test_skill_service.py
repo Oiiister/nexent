@@ -37,7 +37,7 @@ sys.modules['boto3'] = boto3_mock
 nexent_mock = types.ModuleType('nexent')
 nexent_core_mock = types.ModuleType('nexent.core')
 nexent_core_agents_mock = types.ModuleType('nexent.core.agents')
-nexent_core_agents_agent_model_mock = types.ModuleType('nexent.core.agents.agent_model')
+nexent_core_agents_agent_model_mock = types.ModuleType('nexent.core.agents.contracts.config')
 nexent_skills_mock = types.ModuleType('nexent.skills')
 nexent_skills_mock.__path__ = [os.path.join(os.path.dirname(__file__), '../../../sdk/nexent/skills')]  # Required for submodule lookups
 nexent_skills_skill_loader_mock = types.ModuleType('nexent.skills.skill_loader')
@@ -70,7 +70,7 @@ nexent_core_agents_agent_model_mock.ToolConfig = MockToolConfig
 sys.modules['nexent'] = nexent_mock
 sys.modules['nexent.core'] = nexent_core_mock
 sys.modules['nexent.core.agents'] = nexent_core_agents_mock
-sys.modules['nexent.core.agents.agent_model'] = nexent_core_agents_agent_model_mock
+sys.modules['nexent.core.agents.contracts.config'] = nexent_core_agents_agent_model_mock
 sys.modules['nexent.skills'] = nexent_skills_mock
 sys.modules['nexent.skills.skill_loader'] = nexent_skills_skill_loader_mock
 sys.modules['nexent.skills.skill_manager'] = nexent_skills_skill_manager_mock
@@ -295,7 +295,7 @@ sys.modules['management.services.skill.naming'] = utils_skill_import_utils_mock
 # Set up database mocks
 database_mock = types.ModuleType('database')
 database_mock.__path__ = [os.path.abspath(os.path.join(os.path.dirname(__file__), "../../../backend/database"))]
-database_client_mock = types.ModuleType('management.db.client')
+database_client_mock = types.ModuleType('infrastructure.rdb.client')
 database_client_mock.get_db_session = MagicMock()
 database_client_mock.as_dict = MagicMock()
 database_client_mock.filter_property = MagicMock()
@@ -371,6 +371,7 @@ def mock_update_skill_by_id(skill_id, skill_data, tenant_id=None, updated_by=Non
     return {"skill_id": skill_id, "name": skill_data.get("name", "updated")}
 
 database_skill_db_mock.list_skills = mock_list_skills
+database_skill_db_mock.get_tool_ids_by_skill_ids = lambda skill_ids: {skill_id: [] for skill_id in skill_ids}
 database_skill_db_mock.get_skill_by_name = mock_get_skill_by_name
 database_skill_db_mock.get_skill_by_id = mock_get_skill_by_id
 database_skill_db_mock.create_skill = mock_create_skill
@@ -397,21 +398,22 @@ database_mock.skill_db = database_skill_db_mock
 database_mock.db_models = database_db_models_mock
 
 sys.modules['database'] = database_mock
-sys.modules['management.db.client'] = database_client_mock
+sys.modules['infrastructure.rdb.client'] = database_client_mock
+sys.modules["infrastructure.object_storage.client"] = sys.modules["infrastructure.rdb.client"]
 from test.common.database_stubs import install_serialization_stub
-install_serialization_stub(sys.modules["management.db.client"])
+install_serialization_stub(sys.modules["infrastructure.rdb.client"])
 from test.common.database_stubs import install_serialization_stub
-install_serialization_stub(sys.modules["management.db.client"])
+install_serialization_stub(sys.modules["infrastructure.rdb.client"])
 sys.modules['management.db.skill.repository'] = database_skill_db_mock
 sys.modules['management.db.models'] = database_db_models_mock
 sys.modules['management.db.identity.group'] = database_group_db_mock
 sys.modules['management.db.identity.user_tenant'] = database_user_tenant_db_mock
 setattr(database_mock, 'skill_db', database_skill_db_mock)
 
-# Mock nexent.core.agents.run_agent for create_skill_from_request
-nexent_core_agents_run_agent_mock = types.ModuleType('nexent.core.agents.run_agent')
+# Mock nexent.core.agents.orchestration.entry for create_skill_from_request
+nexent_core_agents_run_agent_mock = types.ModuleType('nexent.core.agents.orchestration.entry')
 nexent_core_agents_run_agent_mock.agent_run_thread = MagicMock()
-sys.modules['nexent.core.agents.run_agent'] = nexent_core_agents_run_agent_mock
+sys.modules['nexent.core.agents.orchestration.entry'] = nexent_core_agents_run_agent_mock
 
 # Mock agents.skill_creation_agent module
 agents_mock = types.ModuleType('agents')
@@ -429,6 +431,17 @@ from management.services.skill import params as skill_params
 @pytest.fixture(autouse=True)
 def isolate_skill_yaml_writer(mocker):
     mocker.patch.object(skill_params, "params_dict_to_roundtrip_yaml_text", return_value="params: {}")
+
+
+@pytest.fixture(autouse=True)
+def default_system_configuration(mocker):
+    from test.backend.configuration.helpers import system_config_snapshot
+
+    mocker.patch.object(
+        skill_service,
+        "get_config_snapshot",
+        return_value=system_config_snapshot(),
+    )
 
 from management.services.skill.service import (
     SkillService,
@@ -1159,24 +1172,32 @@ class TestSkillServiceCreateSkillFromFile:
     def test_upload_rejects_content_over_configured_limit(self, monkeypatch):
         """Skill uploads larger than the configured byte limit fail before parsing."""
         service = SkillService(tenant_id="tenant1")
+        from test.backend.configuration.helpers import system_config_snapshot
+
         monkeypatch.setattr(
-            skill_service, "MAX_SKILL_UPLOAD_SIZE_BYTES", 10
+            skill_service,
+            "get_config_snapshot",
+            lambda: system_config_snapshot(MAX_SKILL_UPLOAD_SIZE_MB=1),
         )
         with pytest.raises(AppException, match="Skill upload exceeds") as exc_info:
-            service.create_skill_from_file(b"12345678901", file_type="md")
+            service.create_skill_from_file(b"x" * (1024 * 1024 + 1), file_type="md")
 
         assert exc_info.value.details == {
             "resource": "skill_upload",
-            "limit_mb": consts_const_mock.MAX_SKILL_UPLOAD_SIZE_MB,
-            "limit_bytes": 10,
-            "actual_bytes": 11,
+            "limit_mb": 1,
+            "limit_bytes": 1024 * 1024,
+            "actual_bytes": 1024 * 1024 + 1,
         }
 
     def test_upload_accepts_content_at_configured_limit(self, monkeypatch):
         """The exact configured byte limit remains valid."""
         service = SkillService(tenant_id="tenant1")
+        from test.backend.configuration.helpers import system_config_snapshot
+
         monkeypatch.setattr(
-            skill_service, "MAX_SKILL_UPLOAD_SIZE_BYTES", 10
+            skill_service,
+            "get_config_snapshot",
+            lambda: system_config_snapshot(MAX_SKILL_UPLOAD_SIZE_MB=1),
         )
         monkeypatch.setattr(
             skill_service, "SkillLoader",
@@ -1194,7 +1215,7 @@ class TestSkillServiceCreateSkillFromFile:
         )
         service.skill_manager = MagicMock()
 
-        result = service.create_skill_from_file(b"1234567890", file_type="md")
+        result = service.create_skill_from_file(b"x" * (1024 * 1024), file_type="md")
 
         assert result["name"] == "boundary_skill"
 
@@ -1422,6 +1443,44 @@ class TestSkillServiceUpdateSkill:
 class TestSkillServiceDeleteSkill:
     """Test SkillService.delete_skill method."""
 
+    @pytest.mark.parametrize("caller", ["another-user", None])
+    def test_delete_skill_checks_ownership_before_side_effects(self, mocker, caller):
+        mocker.patch.object(skill_permission, "_get_user_role", return_value=("USER",))
+        mocker.patch.object(skill_permission, "query_group_ids_by_user", return_value=[1])
+        lookup = mocker.patch.object(
+            skill_service.skill_db,
+            "get_skill_by_name",
+            return_value={
+                "skill_id": 1,
+                "created_by": "admin-user",
+                "group_ids": [1],
+                "ingroup_permission": "EDIT",
+            },
+        )
+        delete = mocker.patch.object(skill_service.skill_db, "delete_skill")
+        manager = MagicMock()
+        service = SkillService(skill_manager=manager, tenant_id="test-tenant")
+
+        with pytest.raises(skill_service.ForbiddenError, match="Not authorized to delete this skill"):
+            service.delete_skill("shared-skill", user_id=caller)
+
+        lookup.assert_called_once_with("shared-skill", "test-tenant")
+        manager.resolve_tenant_dir.assert_not_called()
+        delete.assert_not_called()
+
+    def test_delete_skill_allows_existing_tenant_manager(self, mocker):
+        mocker.patch.object(skill_permission, "_get_user_role", return_value=("ADMIN",))
+        mocker.patch.object(
+            skill_service.skill_db,
+            "get_skill_by_name",
+            return_value={"skill_id": 1, "created_by": "owner"},
+        )
+        delete = mocker.patch.object(skill_service.skill_db, "delete_skill", return_value=True)
+        service = create_test_service("test-tenant")
+
+        assert service.delete_skill("shared-skill", user_id="admin-user") is True
+        delete.assert_called_once_with("shared-skill", "test-tenant", updated_by="admin-user")
+
     def test_delete_skill_success(self, mocker):
         mocker.patch(
             'management.services.skill.service.skill_db.delete_skill',
@@ -1433,7 +1492,7 @@ class TestSkillServiceDeleteSkill:
         )
         mocker.patch(
             'management.services.skill.service.skill_db.get_skill_by_name',
-            return_value={"skill_id": 1, "name": "skill_to_delete"}
+            return_value={"skill_id": 1, "name": "skill_to_delete", "created_by": "user123"}
         )
 
         mock_manager = MagicMock()
@@ -1451,7 +1510,7 @@ class TestSkillServiceDeleteSkill:
     def test_delete_skill_cleans_up_tags_after_successful_delete(self, mocker):
         mocker.patch(
             'management.services.skill.service.skill_db.get_skill_by_name',
-            return_value={"skill_id": 1, "name": "skill_to_delete"},
+            return_value={"skill_id": 1, "name": "skill_to_delete", "created_by": "user123"},
         )
         mocker.patch(
             'management.services.skill.service.skill_db.delete_skill',
@@ -1479,7 +1538,7 @@ class TestSkillServiceDeleteSkill:
         )
         mocker.patch(
             'management.services.skill.service.skill_db.get_skill_by_name',
-            return_value={"skill_id": 1, "name": "del_skill"}
+            return_value={"skill_id": 1, "name": "del_skill", "created_by": "user123"}
         )
 
         mock_manager = MagicMock()
@@ -1819,7 +1878,7 @@ class TestSkillServiceOverlayParams:
         skill_data = {"name": "test_skill"}
 
         with patch('os.path.isfile', return_value=True):
-            with patch('builtins.open', mock_open(read_data="key: value\n")):
+            with patch('builtins.open', mock_open(read_data=b"key: value\n")):
                 with patch('management.services.skill.service._parse_skill_params_from_config_bytes', return_value={"key": "value"}):
                     result = service._enrich_configs_from_yaml(skill_data)
 
@@ -3342,7 +3401,7 @@ class TestDeleteSkillFilePathTraversal:
 
         mocker.patch(
             'management.services.skill.service.skill_db.get_skill_by_name',
-            return_value={"skill_id": 1, "name": "test_skill"}
+            return_value={"skill_id": 1, "name": "test_skill", "created_by": "user123"}
         )
         mocker.patch(
             'management.services.skill.service.skill_db.delete_skill',
@@ -3358,7 +3417,7 @@ class TestDeleteSkillFilePathTraversal:
 
         with patch.object(skill_support, 'CONTAINER_SKILLS_PATH', TEST_LOCAL_SKILLS_DIR):
             with patch('os.path.isdir', return_value=False):
-                result = service.delete_skill("test_skill", tenant_id="test-tenant")
+                result = service.delete_skill("test_skill", tenant_id="test-tenant", user_id="user123")
 
         assert result is True
 
@@ -4096,7 +4155,7 @@ class TestSkillServiceDeleteWithLocalDir:
         )
         mocker.patch(
             'management.services.skill.service.skill_db.get_skill_by_name',
-            return_value={"skill_id": 1, "name": "to_delete"}
+            return_value={"skill_id": 1, "name": "to_delete", "created_by": "user123"}
         )
 
         mock_manager = MagicMock()
@@ -4128,7 +4187,7 @@ class TestSkillServiceDeleteWithNoLocalDir:
         )
         mocker.patch(
             'management.services.skill.service.skill_db.get_skill_by_name',
-            return_value={"skill_id": 1, "name": "to_delete"}
+            return_value={"skill_id": 1, "name": "to_delete", "created_by": "user123"}
         )
 
         mock_manager = MagicMock()
@@ -4433,7 +4492,7 @@ class TestSkillServiceDeleteError:
         """Test delete_skill raises exception on error."""
         mocker.patch(
             'management.services.skill.service.skill_db.get_skill_by_name',
-            return_value={"skill_id": 1, "name": "to_delete"}
+            return_value={"skill_id": 1, "name": "to_delete", "created_by": "user123"}
         )
         mocker.patch(
             'management.services.skill.service.skill_db.delete_skill',
@@ -4448,7 +4507,7 @@ class TestSkillServiceDeleteError:
 
         from contracts.errors.exceptions import SkillException
         try:
-            service.delete_skill("to_delete", tenant_id="test-tenant")
+            service.delete_skill("to_delete", tenant_id="test-tenant", user_id="user123")
             assert False, "Should have raised"
         except SkillException as e:
             assert "Failed to delete" in str(e)
@@ -5567,7 +5626,7 @@ class TestSkillServiceDeleteSkillRmtreeError:
         )
         mocker.patch(
             'management.services.skill.service.skill_db.get_skill_by_name',
-            return_value={"skill_id": 1, "name": "to_delete"}
+            return_value={"skill_id": 1, "name": "to_delete", "created_by": "user123"}
         )
 
         mock_manager = MagicMock()
@@ -5580,7 +5639,7 @@ class TestSkillServiceDeleteSkillRmtreeError:
             with patch('shutil.rmtree', side_effect=Exception("rmtree error")):
                 from contracts.errors.exceptions import SkillException
                 try:
-                    service.delete_skill("to_delete", tenant_id="test-tenant")
+                    service.delete_skill("to_delete", tenant_id="test-tenant", user_id="user123")
                     assert False, "Should have raised"
                 except SkillException as e:
                     assert "Failed to delete" in str(e)
@@ -5795,7 +5854,7 @@ class TestSkillServiceDeleteSkillWithTenant:
         """Test delete_skill uses explicit tenant_id parameter."""
         mocker.patch(
             'management.services.skill.service.skill_db.get_skill_by_name',
-            return_value={"skill_id": 1, "name": "to_delete"}
+            return_value={"skill_id": 1, "name": "to_delete", "created_by": "user123"}
         )
         mock_delete = mocker.patch(
             'management.services.skill.service.skill_db.delete_skill',
@@ -5807,7 +5866,7 @@ class TestSkillServiceDeleteSkillWithTenant:
         )
 
         service = create_test_service()
-        result = service.delete_skill("to_delete", tenant_id="explicit-tenant")
+        result = service.delete_skill("to_delete", tenant_id="explicit-tenant", user_id="user123")
 
         assert result is True
         mock_delete.assert_called_once()

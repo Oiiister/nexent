@@ -1,8 +1,9 @@
+# Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All rights reserved.
 """Configuration for context management and compression."""
 
 import logging
 from dataclasses import InitVar, dataclass, field
-from typing import Any, Callable, Dict, Mapping
+from typing import Any, Callable, Dict, Literal, Mapping
 
 from ...prompts import load_prompt
 from .policy import PolicyLayers
@@ -27,6 +28,8 @@ class ContextManagerConfig:
     # and are intentionally not retained as runtime attributes.
     soft_input_budget_tokens: InitVar[int | None] = None
     hard_input_budget_tokens: InitVar[int | None] = None
+    execution_history: Any = None
+    execution_result_role: Literal["assistant", "user"] = "assistant"
     keep_recent_steps: int = 4
     enable_long_term_memory_selection: bool = True
 

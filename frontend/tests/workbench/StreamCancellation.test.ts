@@ -1,4 +1,4 @@
-// Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+// Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All rights reserved.
 
 import { beforeEach, expect, it, vi } from "vitest";
 import type { ChatModelRunOptions } from "@assistant-ui/react";
@@ -223,7 +223,7 @@ it("UT-FE-WB-003 returning to a running conversation uses resume instead of star
   expect(service.stop).not.toHaveBeenCalled();
 });
 
-it("passes Start Chat thinking settings to the normal agent run", async () => {
+it("SU-AC-07 does not revive removed controls from a stale ModelContext", async () => {
   service.runAgent.mockResolvedValue({
     type: "json",
     data: { status: "completed" },
@@ -243,8 +243,10 @@ it("passes Start Chat thinking settings to the normal agent run", async () => {
 
   expect(service.runAgent.mock.calls[0][0]).toMatchObject({
     model_id: 12,
-    generation_config: { deep_thinking: true, thinking_effort: "medium" },
   });
+  expect(service.runAgent.mock.calls[0][0]).not.toHaveProperty(
+    "generation_config"
+  );
 });
 
 const sourceHits = [
@@ -432,6 +434,94 @@ it("keeps image metadata attached to its URL when picture events arrive out of o
   );
 });
 
+it.each([true, false])(
+  "restores search thumbnails from history with picture_web=%s",
+  async (hasPictureUnit) => {
+    const thumbnail = "https://example.test/search-thumbnail.png";
+    const inline = "https://example.test/inline.png";
+    const markerImage = "https://aidp.example/images/0.png";
+    const images = [markerImage, thumbnail, inline];
+    const answer = [
+      `Answer with ![inline](${inline}) and ![AIDP image](/__aidp_image__/j1)`,
+      "[A link to another marker](/__aidp_image__/j2)",
+    ].join("\n\n");
+    const detail = {
+      conversation_id: "42",
+      create_time: 0,
+      message: [
+        {
+          role: "assistant",
+          message_id: 5,
+          message: [
+            ...(hasPictureUnit
+              ? [
+                  {
+                    type: "picture_web",
+                    content: JSON.stringify({ images_url: images }),
+                  },
+                ]
+              : []),
+            { type: "final_answer", content: answer },
+          ],
+          picture: images,
+        },
+      ],
+    } as ApiConversationDetail;
+    const adapter = new RemoteConversationHistoryAdapter(
+      () => "42",
+      async () => ({ remoteId: "42", externalId: "42" }),
+      async () => detail
+    );
+
+    const { messages } = await adapter.load();
+    const parts = messages[0].message.content;
+
+    expect(parts.slice(0, 2)).toEqual([
+      expect.objectContaining({ type: "text", text: answer }),
+      { type: "image", image: thumbnail },
+    ]);
+    expect(parts.filter((part) => part.type === "image")).toHaveLength(1);
+    expect(parts.filter((part) => part.type === "source")).toEqual([
+      expect.objectContaining({ url: markerImage, imageKey: "j1" }),
+      expect.objectContaining({ url: thumbnail, imageKey: "j2" }),
+      expect.objectContaining({ url: inline }),
+    ]);
+  }
+);
+
+it("restores an unreferenced independent AIDP thumbnail with a relative proxy URL", async () => {
+  const url = "/api/ind-aidp/images/mock-signed-reference";
+  const detail = {
+    conversation_id: "42",
+    create_time: 0,
+    message: [
+      {
+        role: "assistant",
+        message_id: 5,
+        message: [
+          { type: "final_answer", content: "Answer without an image marker" },
+        ],
+        picture: [url],
+      },
+    ],
+  } as ApiConversationDetail;
+  const adapter = new RemoteConversationHistoryAdapter(
+    () => "42",
+    async () => ({ remoteId: "42", externalId: "42" }),
+    async () => detail
+  );
+
+  const { messages } = await adapter.load();
+  expect(messages[0].message.content).toEqual([
+    expect.objectContaining({
+      type: "text",
+      text: "Answer without an image marker",
+    }),
+    { type: "data", name: "ind-aidp-thumbnail", data: url },
+    expect.objectContaining({ type: "source", isImage: true, url }),
+  ]);
+});
+
 it("restores separate image hits with the same URL and different metadata", async () => {
   const imageUrl = "https://aidp.example/images/shared.png";
   const images = sourceHits.map((hit, index) => ({
@@ -471,4 +561,7 @@ it("restores separate image hits with the same URL and different metadata", asyn
       .filter((part) => part.type === "source")
       .map((part) => [part.imageKey, part.sourceMetadata])
   ).toEqual(images.map((hit) => [hit.image_key, hit.score_details.metadata]));
+  expect(parts.filter((part) => part.type === "image")).toEqual([
+    { type: "image", image: imageUrl },
+  ]);
 });

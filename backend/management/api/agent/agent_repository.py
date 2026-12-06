@@ -1,29 +1,40 @@
 # Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All rights reserved.
 
-from contracts.agent import AgentRepositoryListingCreateRequest
-from contracts.knowledge import KnowledgeBaseResolution
-from contracts.skill import SkillResolution
-from contracts.tag import TagAssignmentFilter
-from contracts.errors.exceptions import AgentToolImportError
 import json
 import logging
 from http import HTTPStatus
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Body, File, Header, HTTPException, Query, Request, UploadFile
+from fastapi import (
+    APIRouter,
+    Body,
+    File,
+    Header,
+    HTTPException,
+    Query,
+    Request,
+    UploadFile,
+)
 from starlette.responses import JSONResponse, Response
 
-from contracts.errors.exceptions import SkillDuplicateError, UnauthorizedError
 from contracts.agent import AgentRepositoryListingCreateRequest
+from contracts.errors.exceptions import (
+    AgentToolImportError,
+    SkillDuplicateError,
+    UnauthorizedError,
+)
 from contracts.knowledge import KnowledgeBaseResolution
+from contracts.roles import has_any_role
 from contracts.skill import SkillResolution
 from contracts.tag import TagAssignmentFilter
+from management.services.permission.identity.session import get_current_user_context, get_current_user_id, get_current_user_info
+from management.services.monitor.audit import record_security_event
 from management.services.repository.agent.listing import (
     check_repository_import_precheck_impl,
     create_agent_repository_listing_impl,
     delete_official_agent_impl,
-    get_agent_repository_listing_detail_impl,
     get_agent_repository_icon_impl,
+    get_agent_repository_listing_detail_impl,
     import_agent_from_repository_impl,
     list_agent_repository_listings_impl,
     list_agent_repository_tag_stats_impl,
@@ -32,9 +43,8 @@ from management.services.repository.agent.listing import (
     update_agent_repository_status_impl,
     upload_agent_repository_icon_impl,
 )
-from management.services.monitor.audit import record_security_event
 from management.services.repository.agent.sync import sync_official_agents
-from gateway.authentication.auth import get_current_user_context, get_current_user_id
+from management.services.permission.identity.session import get_current_user_context, get_current_user_id
 from contracts.errors.exceptions import AgentToolImportError
 
 logger = logging.getLogger(__name__)
@@ -85,7 +95,7 @@ async def get_agent_repository_icon_api(
 
 
 def _require_super_admin(user_role: str) -> None:
-    if user_role.upper() != "SU":
+    if not has_any_role(user_role, {'SU'}):
         raise UnauthorizedError("Super admin role is required")
 
 
@@ -394,14 +404,16 @@ async def create_agent_repository_listing_api(
 @agent_repository_router.get("/{agent_repository_id}/import_precheck")
 async def check_repository_import_precheck_api(
     agent_repository_id: int,
+    http_request: Request,
     authorization: str = Header(None),
 ):
     """Precheck import dependencies for a shared marketplace listing."""
     try:
-        _, tenant_id = get_current_user_id(authorization)
+        _, tenant_id, language = get_current_user_info(authorization, http_request)
         result = check_repository_import_precheck_impl(
             agent_repository_id=agent_repository_id,
             tenant_id=tenant_id,
+            language=language,
         )
         return JSONResponse(status_code=HTTPStatus.OK, content=result)
     except UnauthorizedError as e:
@@ -421,7 +433,7 @@ async def import_agent_from_repository_api(
 ):
     """Import an agent tree from a marketplace repository listing into the current tenant."""
     try:
-        user_id, tenant_id = get_current_user_id(authorization)
+        user_id, tenant_id, language = get_current_user_info(authorization, http_request)
         skill_resolutions = None
         model_ids = None
         embedding_model_ids = None
@@ -449,6 +461,7 @@ async def import_agent_from_repository_api(
             knowledge_base_resolutions=knowledge_base_resolutions,
             user_id=user_id,
             return_root_id=True,
+            language=language,
         )
         record_security_event(
             "agent_repository_import",

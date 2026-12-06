@@ -18,7 +18,13 @@ def _default_to_ordinary_agent(monkeypatch, _isolated_imports):
         sys.modules["management.db.agent.repository"],
         "is_system_agent",
         lambda *_args, **_kwargs: False,
+        raising=False,
     )
+    from management.db.tool import repository
+    from management.services.configuration import resource_denylist
+
+    monkeypatch.setattr(repository, "select", lambda *args: MagicMock())
+    monkeypatch.setattr(resource_denylist, "require_tool_allowed", MagicMock())
 
 # First mock the consts module to avoid ModuleNotFoundError
 consts_mock = MagicMock()
@@ -82,7 +88,7 @@ utils_mock.auth_utils.get_current_user_id_from_token = MagicMock(
 
 # Add the mocked utils module to sys.modules
 sys.modules['utils'] = utils_mock
-sys.modules['gateway.authentication.auth'] = utils_mock.auth_utils
+sys.modules['management.services.permission.identity.session'] = utils_mock.auth_utils
 
 # Provide a stub for the `boto3` module so that it can be imported safely even
 # if the testing environment does not have it available.
@@ -99,14 +105,16 @@ client_mock.as_dict = MagicMock()
 client_mock.filter_property = MagicMock()
 
 # Add the mocked client module to sys.modules
-sys.modules['management.db.client'] = client_mock
+sys.modules['infrastructure.rdb.client'] = client_mock
+sys.modules["infrastructure.object_storage.client"] = sys.modules["infrastructure.rdb.client"]
 from test.common.database_stubs import install_serialization_stub
-install_serialization_stub(sys.modules["management.db.client"])
+install_serialization_stub(sys.modules["infrastructure.rdb.client"])
 from test.common.database_stubs import install_serialization_stub
-install_serialization_stub(sys.modules["management.db.client"])
-sys.modules['management.db.client'] = client_mock
+install_serialization_stub(sys.modules["infrastructure.rdb.client"])
+sys.modules['infrastructure.rdb.client'] = client_mock
+sys.modules["infrastructure.object_storage.client"] = sys.modules["infrastructure.rdb.client"]
 from test.common.database_stubs import install_serialization_stub
-install_serialization_stub(sys.modules["management.db.client"])
+install_serialization_stub(sys.modules["infrastructure.rdb.client"])
 
 # Mock db_models module
 db_models_mock = MagicMock()
@@ -119,7 +127,11 @@ sys.modules['management.db.models'] = db_models_mock
 
 # Mock agent_db module
 agent_db_mock = MagicMock()
+agent_db_mock.is_system_agent = MagicMock(return_value=False)
 agent_db_mock.logger = MagicMock()
+# Declared up front so the autouse fixture can monkeypatch it: setattr on a bare
+# MagicMock cannot create a brand-new attribute on every pytest version.
+agent_db_mock.is_system_agent = MagicMock(return_value=False)
 
 # Add the mocked agent_db module to sys.modules
 sys.modules['management.db.agent.repository'] = agent_db_mock
@@ -133,7 +145,7 @@ utils_mock.tool_utils = tool_utils_mock
 
 # Add the mocked utils module to sys.modules
 sys.modules['utils'] = utils_mock
-sys.modules['gateway.authentication.auth'] = utils_mock.auth_utils
+sys.modules['management.services.permission.identity.session'] = utils_mock.auth_utils
 sys.modules['management.services.tool.catalog'] = tool_utils_mock
 
 # Now we can safely import the module being tested
@@ -301,10 +313,14 @@ def test_create_or_update_tool_by_tool_info_create_new(monkeypatch, mock_session
     session.flush = MagicMock()
 
     tool_info = MagicMock()
-    tool_info.__dict__ = {"agent_id": 1, "tool_id": 1}
+    tool_info.__dict__ = {"agent_id": 1, "tool_id": 1, "enabled": True}
+    session.scalar.return_value = "search"
+    allow_tool = MagicMock()
+    monkeypatch.setattr("management.services.configuration.resource_denylist.require_tool_allowed", allow_tool)
 
     result = create_or_update_tool_by_tool_info(tool_info, "tenant1", "user1")
 
+    allow_tool.assert_called_once_with("tenant1", "search", 1, session=session)
     # Result is now as_dict() of the tool_instance (a dict)
     assert isinstance(result, dict)
     session.add.assert_called_once()

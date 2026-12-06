@@ -4,8 +4,15 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 
 import { SideNavigation } from "@/components/navigation/SideNavigation";
+import { useGlobalConfigStore } from "@/stores/global";
+import { resolveAccessibleRoutes } from "@/lib/navigationPages";
 
-const state = vi.hoisted(() => ({ speed: true, push: vi.fn() }));
+const state = vi.hoisted(() => ({
+  speed: true,
+  push: vi.fn(),
+  routes: ["/agents", "/models"],
+  user: null as { role: string; roles?: string[] } | null,
+}));
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
@@ -23,7 +30,17 @@ vi.mock("next/link", () => ({
   ),
 }));
 vi.mock("@/components/providers/AuthorizationProvider", () => ({
-  useAuthorizationContext: () => ({ accessibleRoutes: ["/agents", "/models"] }),
+  useAuthorizationContext: () => ({
+    accessibleRoutes: state.routes,
+    user: state.user,
+    canAccessRoute: (route: string) => {
+      if (!state.routes.includes(route)) return false;
+      if (route !== "/ops/configuration") return true;
+      return state.user?.roles
+        ? state.user.roles.includes("SU")
+        : state.user?.role === "SU";
+    },
+  }),
 }));
 vi.mock("@/components/providers/AuthenticationProvider", () => ({
   useAuthenticationContext: () => ({
@@ -74,9 +91,112 @@ vi.mock("@/components/navigation/NotificationBell", () => ({
 beforeEach(() => {
   vi.useFakeTimers();
   state.speed = true;
+  state.routes = ["/agents", "/models"];
+  state.user = null;
+  useGlobalConfigStore.getState().setConfig({});
 });
+
+test("Ops identifiers render menus that navigate to the existing URLs", () => {
+  state.user = { role: "SU", roles: ["SU"] };
+  state.routes = resolveAccessibleRoutes([
+    "ops-dashboard",
+    "ops-configuration",
+  ]);
+  render(<SideNavigation />);
+  fireEvent.click(screen.getByRole("button", { name: "ops.dashboard" }));
+  expect(state.push).toHaveBeenLastCalledWith("/zh/ops/dashboard");
+  fireEvent.click(screen.getByRole("button", { name: "ops.configuration" }));
+  expect(state.push).toHaveBeenLastCalledWith("/zh/ops/configuration");
+});
+
+test.each([undefined, "", "   "])(
+  "keeps a blank-title logo large and clips it when collapsed (%j)",
+  (homeTitle) => {
+    useGlobalConfigStore.getState().setConfig({
+      productName: "System brand",
+      ...(homeTitle === undefined ? {} : { homeTitle }),
+    });
+    const { rail } = setup();
+    const home = screen.getByRole("link", { name: "sidebar.homePage" });
+    const logo = home.querySelector("img")!;
+    expect(home).not.toHaveTextContent("Nexent");
+    expect(home).not.toHaveTextContent("System brand");
+    const logoFrame = logo.parentElement!;
+    const imageClasses = logo.className;
+    const frameClasses = logoFrame.className;
+    expect(home).toHaveClass("overflow-hidden");
+    expect(logoFrame).toHaveClass("w-40", "shrink-0");
+    expect(logo).toHaveClass("w-full", "h-10", "object-contain", "object-left");
+    fireEvent.mouseEnter(rail);
+    expect(logo.className).toBe(imageClasses);
+    expect(logoFrame.className).toBe(frameClasses);
+    expect(home).toHaveTextContent("");
+    fireEvent.mouseLeave(rail);
+    act(() => vi.advanceTimersByTime(160));
+    expect(logo.className).toBe(imageClasses);
+    expect(logoFrame.className).toBe(frameClasses);
+    expect(home).toHaveClass("overflow-hidden");
+  }
+);
 afterEach(() => {
   vi.useRealTimers();
+});
+
+test("uses homepage title and logo instead of system branding", () => {
+  useGlobalConfigStore.getState().setConfig({
+    productName: "System brand",
+    homeTitle: "Homepage",
+    homeLogo: "home-logo.png?v=abc",
+  });
+  const { rail } = setup();
+  fireEvent.mouseEnter(rail);
+  const home = screen.getByRole("link", { name: "sidebar.homePage" });
+  expect(home).toHaveTextContent("Homepage");
+  expect(home).not.toHaveTextContent("System brand");
+  expect(home.querySelector("img")).toHaveAttribute(
+    "src",
+    "/home-logo.png?v=abc"
+  );
+  expect(home.querySelector("img")).toHaveClass("w-10", "h-10");
+});
+
+test("reads legacy homepage values but explicit empty settings clear them", () => {
+  const legacy = {
+    productName: "System brand",
+    tabTitle: "Legacy home",
+    tabLogo: "browser-tab-logo.png?v=abc",
+  };
+  useGlobalConfigStore.getState().setConfig(legacy);
+  const { rail } = setup();
+  fireEvent.mouseEnter(rail);
+  const home = screen.getByRole("link", { name: "sidebar.homePage" });
+  expect(home).toHaveTextContent("Legacy home");
+  expect(home.querySelector("img")).toHaveAttribute(
+    "src",
+    "/browser-tab-logo.png?v=abc"
+  );
+  act(() =>
+    useGlobalConfigStore
+      .getState()
+      .setConfig({ ...legacy, homeTitle: "", homeLogo: "" })
+  );
+  expect(home).toHaveTextContent("");
+  expect(home.querySelector("img")).toHaveAttribute(
+    "src",
+    "/modelengine-logo.png"
+  );
+});
+
+test("falls back to the system image when a homepage logo fails to load", () => {
+  useGlobalConfigStore
+    .getState()
+    .setConfig({ homeLogo: "home-logo.jpg?v=abc" });
+  setup();
+  const logo = screen
+    .getByRole("link", { name: "sidebar.homePage" })
+    .querySelector("img")!;
+  fireEvent.error(logo);
+  expect(logo).toHaveAttribute("src", "/modelengine-logo.png");
 });
 function setup(onPinnedChange?: (pinned: boolean) => void) {
   const result = render(<SideNavigation onPinnedChange={onPinnedChange} />);
@@ -181,4 +301,41 @@ test("unmount releases the pinned layout reservation for standalone pages", () =
   expect(onPinnedChange).toHaveBeenLastCalledWith(true);
   unmount();
   expect(onPinnedChange).toHaveBeenLastCalledWith(false);
+});
+
+test.each([
+  ["OPS", undefined, true],
+  ["SU", undefined, true],
+  ["ADMIN", ["ADMIN", "OPS"], true],
+  ["DEV", ["DEV", "OPS"], true],
+  ["ADMIN", undefined, false],
+  ["DEV", undefined, false],
+  ["USER", undefined, false],
+  ["SU", [], false],
+  ["ADMIN", ["ADMIN"], false],
+  ["SU", ["SU", "OPS"], false],
+])(
+  "gates the trajectory menu by effective roles (%s, %j)",
+  (role, roles, allowed) => {
+    state.user = { role, roles };
+    state.routes = ["/observability"];
+    render(<SideNavigation />);
+    const link = screen.queryByRole("button", {
+      name: "sidebar.observability",
+    });
+    if (allowed) expect(link).toBeInTheDocument();
+    else expect(link).not.toBeInTheDocument();
+  }
+);
+
+test.each([
+  ["OPS", ["OPS"], false],
+  ["SU", ["SU"], true],
+])("gates system configuration for %s", (role, roles, allowed) => {
+  state.user = { role, roles };
+  state.routes = ["/ops/configuration"];
+  render(<SideNavigation />);
+  const item = screen.queryByRole("button", { name: "ops.configuration" });
+  if (allowed) expect(item).toBeInTheDocument();
+  else expect(item).not.toBeInTheDocument();
 });

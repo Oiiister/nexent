@@ -5,8 +5,8 @@
 import { useState } from "react";
 import { useParams, usePathname, useRouter } from "next/navigation";
 import { useTranslation } from "react-i18next";
-import { App, Button, Dropdown, Modal, Tooltip } from "antd";
-import type { MenuProps } from "antd";
+import { App, Button, Dropdown, Modal, Tooltip, type MenuProps } from "antd";
+
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Copy,
@@ -15,8 +15,8 @@ import {
   GitBranch,
   MoreHorizontal,
   Network,
-  Send,
-  Settings2,
+  Share2,
+  LineChart,
   Trash2,
 } from "lucide-react";
 
@@ -24,6 +24,7 @@ import A2AServerSettingsPanel from "./a2a/A2AServerSettingsPanel";
 import AgentCallRelationshipModal from "@/components/agent/AgentCallRelationshipModal";
 import { useConfirmModal } from "@/hooks/useConfirmModal";
 import { useAgentInfo } from "@/hooks/agent/useAgentInfo";
+import { getAgentDeleteErrorMessage } from "@/lib/agentDeleteError";
 import log from "@/lib/logger";
 import { getTenantResourceLimitMessage } from "@/const/errorMessageI18n";
 import { a2aClientService } from "@/services/a2aService";
@@ -31,27 +32,34 @@ import {
   deleteAgent,
   exportAgent,
   generateUniqueCopyName,
+  normalizeTags,
   searchAgentInfo,
   updateAgentInfo,
   updateToolConfig,
 } from "@/services/agentConfigService";
 import { useAgentStore } from "@/stores/agentStore";
+import type { Agent } from "@/types/agentConfig";
+import type {
+  AgentRepositoryListingCreatePayload,
+  MyEditableAgentItem,
+} from "@/types/agentRepository";
+import { isCurrentVersionListed } from "@/lib/agentRepositoryMine";
+import { useCreateAgentRepositoryListing } from "@/hooks/agentRepository/useAgentRepositoryListings";
+import { AgentApplyListingModal } from "@/components/agent/AgentApplyListingModal";
 
 export default function AgentConfigActions({
+  agent,
   agentId: agentIdProp,
   agentName: agentNameProp,
   readOnly,
   variant = "buttons",
-  onConfigure,
-  onPublish,
   onManageVersions,
 }: {
+  agent?: Agent;
   agentId?: number | null;
   agentName?: string;
   readOnly?: boolean;
   variant?: "buttons" | "menu" | "table";
-  onConfigure?: (agentId: number) => void;
-  onPublish?: (agentId: number) => void;
   onManageVersions?: (agentId: number) => void;
 }) {
   const { t } = useTranslation("common");
@@ -60,7 +68,10 @@ export default function AgentConfigActions({
   const queryClient = useQueryClient();
   const router = useRouter();
   const pathname = usePathname();
-  const { agentId: routeAgentId } = useParams<{ agentId?: string }>();
+  const { agentId: routeAgentId, locale } = useParams<{
+    agentId?: string;
+    locale?: string;
+  }>();
   const storeAgentId = useAgentStore((state) => state.agentId);
   const agentId = agentIdProp ?? storeAgentId;
   const editedAgent = useAgentStore((state) => state.editedAgent);
@@ -72,6 +83,45 @@ export default function AgentConfigActions({
   const { agentInfo } = useAgentInfo(variant === "buttons" ? agentId : null);
   const [isRelationshipVisible, setIsRelationshipVisible] = useState(false);
   const [isA2ASettingsVisible, setIsA2ASettingsVisible] = useState(false);
+  const [listingTarget, setListingTarget] =
+    useState<MyEditableAgentItem | null>(null);
+  const createListing = useCreateAgentRepositoryListing();
+  const listingAgent: MyEditableAgentItem | null =
+    agent && agentId !== null
+      ? {
+          agent_id: agentId,
+          name: agent.display_name || agent.name,
+          description: agent.description,
+          current_version_no: agent.current_version_no,
+          version_label: agent.version_label,
+          icon_url: agent.icon_url,
+          tags: normalizeTags(agent.tags),
+          permission: isReadOnly ? "READ_ONLY" : "EDIT",
+          repository_info: agent.repository_info ?? [],
+        }
+      : null;
+  const canEvaluate = (listingAgent?.current_version_no ?? 0) > 0;
+  const canApplyListing =
+    canEvaluate &&
+    !isReadOnly &&
+    listingAgent !== null &&
+    !isCurrentVersionListed(listingAgent);
+  const submitListing = async (
+    payload: AgentRepositoryListingCreatePayload
+  ) => {
+    if (!listingTarget || createListing.isPending) return;
+    try {
+      await createListing.mutateAsync({
+        agentId: listingTarget.agent_id,
+        versionNo: listingTarget.current_version_no!,
+        payload,
+      });
+      message.success(t("repository.mine.applySuccess"));
+      setListingTarget(null);
+    } catch {
+      message.error(t("repository.mine.applyError"));
+    }
+  };
   const { data: a2aSettingsData, isLoading: isLoadingA2ASettings } = useQuery({
     queryKey: ["a2aServerSettings", agentId],
     queryFn: () => a2aClientService.getServerSettings(agentId!),
@@ -147,6 +197,7 @@ export default function AgentConfigActions({
       )
         .map((id: any) => Number(id))
         .filter((id: number) => Number.isFinite(id));
+      const subAgentRelations: Agent["sub_agent_relations"] = detail.sub_agent_relations;
       const modelIdsForCopy = (() => {
         if (detail.model_ids && detail.model_ids.length > 0) {
           return detail.model_ids;
@@ -194,6 +245,7 @@ export default function AgentConfigActions({
         provide_run_summary: detail.provide_run_summary,
         enable_protocol_repair_retry:
           detail.enable_protocol_repair_retry ?? false,
+        enable_memory: detail.enable_memory ?? true,
         enabled: detail.enabled,
         business_description: detail.business_description,
         prompt: detail.prompt,
@@ -203,6 +255,15 @@ export default function AgentConfigActions({
         enabled_tool_ids: enabledToolIds,
         skill_instances: skillInstancesFromSource,
         related_agent_ids: subAgentIds,
+        related_agents: subAgentIds.map((id) => {
+          const relation = subAgentRelations?.find(({ agent_id }) => agent_id === id);
+          return {
+            agent_id: id,
+            version_no: relation?.bound_version_no === undefined
+              ? (relation?.version_no ?? null)
+              : relation.bound_version_no,
+          };
+        }),
       });
 
       if (!createResult.success || !createResult.data?.agent_id) {
@@ -262,7 +323,11 @@ export default function AgentConfigActions({
     if (agentId === null) return;
 
     deleteAgentMutation.mutate(agentId, {
-      onSuccess: () => {
+      onSuccess: (result) => {
+        if (!result.success) {
+          message.error(getAgentDeleteErrorMessage(result.error, t));
+          return;
+        }
         message.success(
           t("businessLogic.config.error.agentDeleteSuccess", {
             name: agentName,
@@ -286,29 +351,32 @@ export default function AgentConfigActions({
 
   const disabled = agentId === null;
   const menuItems: NonNullable<MenuProps["items"]> = [];
-  if (onConfigure) {
-    menuItems.push({
-      key: "configure",
-      icon: <Settings2 className="size-3.5" />,
-      label: t("agentConfig.list.configure"),
-      disabled,
-      onClick: () => {
-        if (agentId !== null) onConfigure(agentId);
+  if (agent) {
+    menuItems.push(
+      {
+        key: "listing",
+        icon: <Share2 className="size-3.5" />,
+        label: t("agentConfig.list.listing"),
+        disabled: !canApplyListing || createListing.isPending,
+        onClick: () => {
+          if (canApplyListing) setListingTarget(listingAgent);
+        },
       },
-    });
+      {
+        key: "evaluate",
+        icon: <LineChart className="size-3.5" />,
+        label: t("agentRepository.mine.evaluate"),
+        disabled: !canEvaluate,
+        onClick: () => {
+          if (canEvaluate && agentId !== null)
+            router.push(
+              `/${locale ?? pathname.split("/")[1]}/evaluation?agent_ids=${encodeURIComponent(JSON.stringify([agentId]))}`
+            );
+        },
+      }
+    );
   }
-  if (onPublish) {
-    menuItems.push({
-      key: "publish",
-      icon: <Send className="size-3.5" />,
-      label: t("agentConfig.list.publish"),
-      disabled: disabled || isReadOnly,
-      onClick: () => {
-        if (agentId !== null) onPublish(agentId);
-      },
-    });
-  }
-  if (onConfigure || onPublish) menuItems.push({ type: "divider" });
+  if (agent) menuItems.push({ type: "divider" });
   menuItems.push(
     {
       key: "copy",
@@ -376,11 +444,22 @@ export default function AgentConfigActions({
 
   return (
     <>
+      {listingTarget && (
+        <AgentApplyListingModal
+          open
+          agent={listingTarget}
+          isSubmitting={createListing.isPending}
+          onClose={() => {
+            if (!createListing.isPending) setListingTarget(null);
+          }}
+          onSubmit={submitListing}
+        />
+      )}
       {variant === "table" ? (
         <>
           <button
             type="button"
-            className="text-[#0067d1] hover:text-[#0052a8] disabled:cursor-not-allowed disabled:opacity-50"
+            className="text-[var(--color-brand)] hover:text-[var(--color-brand-hover)] disabled:cursor-not-allowed disabled:opacity-50"
             disabled={disabled || isReadOnly}
             onClick={handleDeleteAction}
           >

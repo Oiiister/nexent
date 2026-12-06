@@ -14,9 +14,10 @@ from contracts.conversation import (
     encode_agent_conversation_cursor,
     encode_agent_group_cursor,
 )
-from management.db.client import get_db_session
+from infrastructure.rdb.client import get_db_session
 from management.db.agent.models import AgentInfo
 from management.db.conversation.models import ConversationRecord
+from management.db.conversation.classification import is_workbench_history
 
 
 def _escape_like(value: str) -> str:
@@ -24,12 +25,12 @@ def _escape_like(value: str) -> str:
 
 
 def _agent_group_name(agent_id, tenant_id: str):
+    # Soft-deleted Agents keep their historical group label; availability stays separate.
     return (
         select(func.coalesce(AgentInfo.display_name, AgentInfo.name))
         .where(
             AgentInfo.agent_id == agent_id,
             AgentInfo.version_no == 0,
-            AgentInfo.delete_flag == "N",
             AgentInfo.tenant_id.in_([tenant_id, ASSET_OWNER_TENANT_ID]),
         )
         .order_by(case((AgentInfo.tenant_id == tenant_id, 0), else_=1))
@@ -51,11 +52,23 @@ def _group_source(user_id: str):
         .where(
             ConversationRecord.created_by == user_id,
             ConversationRecord.delete_flag == "N",
-            ConversationRecord.workbench_config.is_(None),
+            ~is_workbench_history(),
         )
         .group_by(ConversationRecord.agent_id)
         .subquery()
     )
+
+
+def list_recent_conversation_agent_ids(user_id: str) -> list[int]:
+    """Order distinct Agent IDs by the same activity as the history groups."""
+    groups = _group_source(user_id)
+    statement = (
+        select(groups.c.agent_id)
+        .where(groups.c.agent_id.is_not(None))
+        .order_by(desc(groups.c.activity_time), desc(groups.c.agent_id))
+    )
+    with get_db_session() as session:
+        return list(session.scalars(statement))
 
 
 def _group_query(user_id: str, tenant_id: str, search: str):
@@ -72,19 +85,28 @@ def _group_query(user_id: str, tenant_id: str, search: str):
             AgentInfo.tenant_id.in_([tenant_id, ASSET_OWNER_TENANT_ID]),
         )
     ).label("agent_available")
+    agent_deleted = exists(
+        select(1).where(
+            AgentInfo.agent_id == groups.c.agent_id,
+            AgentInfo.version_no == 0,
+            AgentInfo.delete_flag == "Y",
+            AgentInfo.tenant_id.in_([tenant_id, ASSET_OWNER_TENANT_ID]),
+        )
+    ).label("agent_deleted")
     statement = select(
         groups.c.agent_id,
         group_id,
         groups.c.activity_time,
         agent_name,
         agent_available,
+        agent_deleted,
     )
 
     pinned_group = exists(
         select(1).where(
             ConversationRecord.created_by == user_id,
             ConversationRecord.delete_flag == "N",
-            ConversationRecord.workbench_config.is_(None),
+            ~is_workbench_history(),
             ConversationRecord.workbench_pinned_at.is_not(None),
             ConversationRecord.agent_id.is_not_distinct_from(groups.c.agent_id),
         )
@@ -94,7 +116,7 @@ def _group_query(user_id: str, tenant_id: str, search: str):
             select(1).where(
                 ConversationRecord.created_by == user_id,
                 ConversationRecord.delete_flag == "N",
-                ConversationRecord.workbench_config.is_(None),
+                ~is_workbench_history(),
                 ConversationRecord.agent_id.is_not_distinct_from(groups.c.agent_id),
                 ConversationRecord.conversation_title.ilike(
                     f"%{_escape_like(search)}%", escape="\\"
@@ -119,6 +141,7 @@ def _serialize_group(row) -> dict[str, Any]:
         "agent_id": agent_id,
         "agent_name": row.agent_name,
         "agent_available": bool(row.agent_available) if agent_id is not None else True,
+        "agent_deleted": bool(row.agent_deleted) if agent_id is not None else False,
         "last_activity_time": int(conversation_time_as_utc(row.activity_time).timestamp() * 1000),
         "matched_conversation": bool(row.matched_conversation),
     }
@@ -229,7 +252,7 @@ def _conversation_statement(user_id: str, group_key: str, search: str):
     ).where(
         ConversationRecord.created_by == user_id,
         ConversationRecord.delete_flag == "N",
-        ConversationRecord.workbench_config.is_(None),
+        ~is_workbench_history(),
         _group_filter(group_key),
     )
     if search:
@@ -301,7 +324,7 @@ def list_agent_conversation_ids(user_id: str, agent_id: int) -> list[int]:
             .where(
                 ConversationRecord.created_by == user_id,
                 ConversationRecord.delete_flag == "N",
-                ConversationRecord.workbench_config.is_(None),
+                ~is_workbench_history(),
                 ConversationRecord.agent_id == agent_id,
             )
             .order_by(desc(ConversationRecord.conversation_id))

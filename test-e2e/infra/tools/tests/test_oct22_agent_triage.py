@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'automation'))
+from d4 import faf_client
 from shared.final_answers import final_answer_text, assert_rejected_answer_stream
 from shared import runtime_fault
 from shared import faf
@@ -31,6 +32,30 @@ async def test_faf_default_model_selection_keeps_the_configured_factory(monkeypa
     monkeypatch.delenv('NEXENT_FAF_MODEL_NAME', raising=False)
     monkeypatch.setattr(faf, 'client', lambda *args, **kwargs: pytest.fail('Unexpected catalog lookup'))
     assert await faf.selected_faf_model(SimpleNamespace()) is None
+
+
+@pytest.mark.asyncio
+async def test_faf_cleanup_without_manifest_does_not_authenticate(tmp_path, monkeypatch):
+    monkeypatch.setenv('RESULT_DIR', str(tmp_path))
+    sign_in = AsyncMock()
+    monkeypatch.setattr(faf_client, 'sign_in', sign_in)
+    assert await faf_client.run('cleanup') == {'cleaned': True}
+    sign_in.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_faf_setup_cleans_owned_agents_if_a_model_has_no_catalog_name(tmp_path, monkeypatch):
+    monkeypatch.setenv('RESULT_DIR', str(tmp_path))
+    identity = SimpleNamespace()
+    fixtures = {'pure': {'agent_id': 10, 'model_id': 21}}
+    cleanup = AsyncMock()
+    monkeypatch.setattr(faf_client, 'sign_in', AsyncMock(return_value=identity))
+    monkeypatch.setattr(faf_client, 'load_model_catalog', AsyncMock(return_value=([], None, None)))
+    monkeypatch.setattr(faf_client, 'prepare_faf_agents', AsyncMock(return_value=fixtures))
+    monkeypatch.setattr(faf_client, 'cleanup_faf_agents', cleanup)
+    with pytest.raises(ValueError, match='no visible catalog name'):
+        await faf_client.run('setup')
+    cleanup.assert_awaited_once_with(identity, fixtures)
 
 
 @pytest.mark.asyncio
@@ -145,16 +170,29 @@ async def test_tpc_provider_keeps_auxiliary_calls_out_of_sequence_and_preserves_
         assert (await api.get(path + '/__stats')).status_code == 404
         assert (await api.post(path + '/__control', json={'responses': ['<code>broken(', '<final_answer>OK</final_answer>'],
                                                         'finish_reason': 'length'})).status_code == 200
-        await api.post(path + '/v1/chat/completions', json={'max_tokens': 100, 'model': 'tpc'})
+        system = {'role': 'system', 'content': 'Run the Agent'}
+        generation = {'model': 'tpc', 'stream': True, 'messages': [system]}
+        await api.post(path + '/v1/chat/completions',
+                       json={**generation, 'stream': False, 'max_tokens': 4096})
+        await api.post(path + '/v1/chat/completions',
+                       json={**generation, 'messages': [{'role': 'user', 'content': 'Hello'}]})
         assert (await api.get(path + '/__stats')).json()['request_count'] == 0
-        response = await api.post(path + '/v1/chat/completions', json={'max_tokens': 4096, 'model': 'tpc', 'stream': True})
+        response = await api.post(path + '/v1/chat/completions', json={**generation, 'max_completion_tokens': 2048})
         frames = [json.loads(line[5:]) for line in response.text.splitlines()
                   if line.startswith('data:') and line[5:].strip() != '[DONE]']
         assert ''.join(frame['choices'][0]['delta'].get('content', '') for frame in frames) == '<code>broken('
         assert frames[-1]['choices'][0]['finish_reason'] == 'length'
-        second = await api.post(path + '/v1/chat/completions', json={'max_tokens': 4096, 'model': 'tpc'})
-        assert second.json()['choices'][0]['message']['content'] == '<final_answer>OK</final_answer>'
+        second = await api.post(path + '/v1/chat/completions', json=generation)
+        frames = [json.loads(line[5:]) for line in second.text.splitlines()
+                  if line.startswith('data:') and line[5:].strip() != '[DONE]']
+        assert ''.join(frame['choices'][0]['delta'].get('content', '') for frame in frames) == '<final_answer>OK</final_answer>'
         assert (await api.get(path + '/__stats')).json()['request_count'] == 2
+        assert (await api.post(path + '/__control', json={'responses': ['<final_answer>OK</final_answer>'], 'observation_marker': 123})).status_code == 400
+        assert (await api.post(path + '/__control', json={'responses': ['<final_answer>OK</final_answer>'], 'observation_marker': 'REAL_MARKER'})).status_code == 200
+        await api.post(path + '/v1/chat/completions', json=generation)
+        await api.post(path + '/v1/chat/completions',
+                       json={**generation, 'messages': [system, {'role': 'assistant', 'content': 'REAL_MARKER'}]})
+        assert (await api.get(path + '/__stats')).json()['observation_counts'] == [0, 1]
         assert (await api.delete(path)).status_code == 200
         assert (await api.get(path + '/__stats')).status_code == 404
     remote = httpx.ASGITransport(app=app, client=('192.0.2.1', 1234))
@@ -206,3 +244,31 @@ async def test_fault_model_reaches_inference_only_after_catalog_admission(monkey
             async with runtime_fault.owned_failure_model(owner, 'AGT-015'):
                 pytest.fail('Unadmitted fixture reached inference')
     assert writes[-1][0] == '/model/delete'
+
+
+def test_northbound_trace_poll_waits_for_runtime_batch(monkeypatch, tmp_path):
+    import importlib.util
+    case = Path(__file__).resolve().parents[3] / 'cases/NB-OTEL-D3-001/test.py'
+    spec = importlib.util.spec_from_file_location('nb_trace_polling', case)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    trace_id = 'f' * 32
+    def span(route, span_id):
+        return {'name': route, 'attributes': {'http.route': route},
+                'context': {'trace_id': trace_id, 'span_id': span_id},
+                'start_time': '2026-11-13T00:00:00Z', 'end_time': '2026-11-13T00:00:01Z'}
+    north = span('/nb/v1/chat/run', '1' * 16)
+    runtime = span('/agent/internal/northbound/run', '2' * 16)
+    batches = iter([[north], [north, runtime]])
+    calls = []
+    def get(*args, **kwargs):
+        calls.append('read')
+        data = next(batches)
+        return SimpleNamespace(status_code=200, json=lambda: {'data': data})
+    monkeypatch.setattr(module.requests, 'get', get)
+    monkeypatch.setattr(module.time, 'sleep', lambda *_: None)
+    monkeypatch.setenv('NEXENT_TEST_ARTIFACT_DIR', str(tmp_path))
+    result = module.read_trace({'phoenix_url': 'http://fixture', 'phoenix_project': 'test',
+                               'phoenix_api_key': 'fixture-phoenix', 'northbound_api_key': 'fixture-northbound'},
+                              trace_id, '/nb/v1/chat/run', require_runtime=True)
+    assert result == [north, runtime] and calls == ['read', 'read']

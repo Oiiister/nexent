@@ -27,14 +27,18 @@ import {
 async function renderSkillStream(
   events: SkillCreationEvent[],
   onNl2SkillEvent?: (event: SkillCreationEvent) => void,
-  messages?: unknown[]
+  messages?: unknown[],
+  custom?: Record<string, unknown>,
+  bufferedTail = false
 ) {
   runAgent.mockImplementationOnce(async () =>
     new ReadableStream<Uint8Array>({
       start(controller) {
-        for (const event of events) {
+        for (const [index, event] of events.entries()) {
           controller.enqueue(
-            new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`)
+            new TextEncoder().encode(
+              `data: ${JSON.stringify(event)}${bufferedTail && index === events.length - 1 ? "" : "\n\n"}`
+            )
           );
         }
         controller.close();
@@ -51,7 +55,9 @@ async function renderSkillStream(
     ],
     abortSignal: new AbortController().signal,
     context: {},
-    runConfig: { custom: { runtimeMode: "nl2skill", onNl2SkillEvent } },
+    runConfig: {
+      custom: { runtimeMode: "nl2skill", onNl2SkillEvent, ...custom },
+    },
     unstable_threadId: "local-skill",
   } as unknown as ChatModelRunOptions;
   const run = remoteChatModelAdapter.run(input);
@@ -61,8 +67,30 @@ async function renderSkillStream(
   } else {
     results.push(await run);
   }
+  expect(runAgent.mock.calls.at(-1)?.[0]).toMatchObject({
+    runtime_mode: "nl2skill",
+    persist_history: true,
+  });
   return results.at(-1)?.content ?? [];
 }
+
+it("resolves the latest Skill snapshot once at request time", async () => {
+  let files = [{ path: "SKILL.md", content: "old" }];
+  const getDraftSnapshot = vi.fn(() => ({ files }));
+  const custom = { getDraftSnapshot, draftSnapshot: { files: [] } };
+  files = [{ path: "SKILL.md", content: "latest" }];
+  await renderSkillStream([{ type: "done" }], undefined, undefined, custom);
+  expect(getDraftSnapshot).toHaveBeenCalledTimes(1);
+  expect(runAgent.mock.calls.at(-1)?.[0].draft_snapshot).toEqual({ files });
+});
+
+it("preserves static Skill snapshots for existing callers", async () => {
+  const draftSnapshot = { files: [{ path: "SKILL.md", content: "static" }] };
+  await renderSkillStream([{ type: "done" }], undefined, undefined, {
+    draftSnapshot,
+  });
+  expect(runAgent.mock.calls.at(-1)?.[0].draft_snapshot).toEqual(draftSnapshot);
+});
 
 it("does not create an empty Reasoning block for a Skill step marker", async () => {
   const content = await renderSkillStream([
@@ -84,6 +112,9 @@ it("saves only successful streamed files after rollback without mutating the pri
     [
       { type: "agent_new_run", content: "" },
       { type: "model_attempt_control", phase: "begin", attempt_id: "a1" },
+      {
+        type: "skill_metadata", name: "rejected", description: "Rejected draft", tags: [], attempt_id: "a1",
+      },
       { type: "skill_body", content: "FAILED", attempt_id: "a1" },
       {
         type: "file_content",
@@ -94,10 +125,12 @@ it("saves only successful streamed files after rollback without mutating the pri
       { type: "summary", content: "Wrong summary", attempt_id: "a1" },
       { type: "model_attempt_control", phase: "rollback", attempt_id: "a1" },
       { type: "model_attempt_control", phase: "begin", attempt_id: "a2" },
-      { type: "skill_body", content: "---\nname: demo\n", attempt_id: "a2" },
+      {
+        type: "skill_metadata", name: "demo", description: "Demo skill", tags: ["demo"], attempt_id: "a2",
+      },
       {
         type: "skill_body",
-        content: "description: Demo skill\ntags: [demo]\n---\n# Demo",
+        content: "# Demo",
         attempt_id: "a2",
       },
       {
@@ -122,7 +155,7 @@ it("saves only successful streamed files after rollback without mutating the pri
     content: "# Demo",
     files: [{ path: "run.py", content: "print('ok')" }],
   });
-  expect(JSON.stringify(content)).not.toMatch(/FAILED|BAD|Wrong summary/);
+  expect(JSON.stringify(content)).not.toMatch(/FAILED|BAD|Wrong summary|Demo skill|Rejected draft/);
   expect(content).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
@@ -205,3 +238,30 @@ it("sends the original request when continuing after an empty failed response", 
     { role: "assistant", content: "" },
   ]);
 });
+
+for (const bufferedTail of [false, true]) {
+  it(`accumulates projected Jiuwen intermediate Markdown (buffered tail: ${bufferedTail})`, async () => {
+    const fragments = [
+      "1",
+      ". **",
+      "分析请求",
+      "**：\n",
+      "- 目标：",
+      "会议纪要整理",
+    ];
+    const content = await renderSkillStream(
+      fragments.map((fragment) => ({
+        type: "model_output_thinking",
+        content: fragment,
+      })),
+      undefined,
+      undefined,
+      undefined,
+      bufferedTail
+    );
+    expect(content.filter((part) => part.type === "reasoning")).toEqual([
+      expect.objectContaining({ text: fragments.join("") }),
+    ]);
+    expect(content.filter((part) => part.type === "text")).toEqual([]);
+  });
+}

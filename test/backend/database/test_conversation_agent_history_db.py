@@ -16,7 +16,7 @@ from contracts.conversation import (
     encode_agent_conversation_cursor,
     encode_agent_group_cursor,
 )
-from database import conversation_agent_history_db as db
+from management.db.identity import conversation_agent_history_db as db
 
 
 @pytest.fixture
@@ -31,13 +31,14 @@ def session(monkeypatch):
     return value
 
 
-def _group_row(agent_id, group_id, activity, name, available=True, matched=False):
+def _group_row(agent_id, group_id, activity, name, available=True, matched=False, deleted=False):
     return SimpleNamespace(
         agent_id=agent_id,
         group_id=group_id,
         activity_time=activity,
         agent_name=name,
         agent_available=available,
+        agent_deleted=deleted,
         matched_conversation=matched,
     )
 
@@ -95,7 +96,7 @@ def test_group_page_orders_by_activity_and_keeps_pins_outside_ordinary_quota(ses
     assert session.execute.call_count == 2
     sql = str(session.execute.call_args_list[1].args[0].compile(dialect=postgresql.dialect()))
     assert "GROUP BY nexent.conversation_record_t.agent_id" in sql
-    assert "workbench_config IS NULL" in sql
+    assert "NOT (nexent.conversation_record_t.workbench_config IS NOT NULL OR" in sql
     assert "ORDER BY anon_1.activity_time DESC, group_id DESC" in sql
     assert "created_by" in sql and "delete_flag" in sql
 
@@ -108,6 +109,22 @@ def test_group_page_rejects_invalid_limit_and_cursor_before_query(session):
             "owner", "tenant", cursor="invalid-cursor"
         )
     session.execute.assert_not_called()
+
+
+def test_recent_agent_ids_use_history_activity_and_exclude_other_conversations(session):
+    session.scalars.return_value = [9, 4]
+
+    assert db.list_recent_conversation_agent_ids("reader") == [9, 4]
+
+    statement = session.scalars.call_args.args[0]
+    compiled = statement.compile(dialect=postgresql.dialect())
+    sql = str(compiled)
+    assert "max(coalesce(" in sql
+    assert "GROUP BY nexent.conversation_record_t.agent_id" in sql
+    assert "anon_1.agent_id IS NOT NULL" in sql
+    assert "ORDER BY anon_1.activity_time DESC, anon_1.agent_id DESC" in sql
+    assert "NOT (nexent.conversation_record_t.workbench_config IS NOT NULL OR" in sql
+    assert compiled.params["created_by_1"] == "reader"
 
 
 def test_group_conversation_page_returns_cursor_and_full_pin_snapshot(session):
@@ -132,7 +149,7 @@ def test_group_conversation_page_returns_cursor_and_full_pin_snapshot(session):
     )
     assert "conversation_title ILIKE" in ordinary_sql
     assert "ORDER BY activity_time DESC, nexent.conversation_record_t.conversation_id DESC" in ordinary_sql
-    assert "created_by" in ordinary_sql and "workbench_config IS NULL" in ordinary_sql
+    assert "created_by" in ordinary_sql and "NOT (nexent.conversation_record_t.workbench_config IS NOT NULL OR" in ordinary_sql
 
 
 @pytest.mark.parametrize("group_key", ["", "agent:0", "agent:-1", "agent:01", "agent:nope"])
@@ -148,7 +165,7 @@ def test_agent_conversation_ids_are_scoped_to_owner_and_one_agent(session):
     assert db.list_agent_conversation_ids("owner", 7) == [11, 12]
     query = session.scalars.call_args.args[0]
     sql = str(query.compile(dialect=postgresql.dialect()))
-    assert "created_by" in sql and "agent_id" in sql and "workbench_config IS NULL" in sql
+    assert "created_by" in sql and "agent_id" in sql and "NOT (nexent.conversation_record_t.workbench_config IS NOT NULL OR" in sql
     assert "delete_flag" in sql
     assert query.compile(dialect=postgresql.dialect()).params["created_by_1"] == "owner"
     assert query.compile(dialect=postgresql.dialect()).params["agent_id_1"] == 7
@@ -163,7 +180,7 @@ def test_agent_conversation_ids_reject_invalid_identity_before_query(session):
 @pytest.mark.parametrize("workbench_config", [None, {}, {"mode": "agent_create"}])
 def test_detail_activity_is_added_only_to_agent_chat(monkeypatch, session, workbench_config):
     """Preserve the existing Workbench detail response while enriching Agent chat."""
-    from database import conversation_db as history_db
+    from management.db.conversation import repository as history_db
 
     @contextmanager
     def sessions():
@@ -239,6 +256,47 @@ def test_group_page_search_escapes_wildcards(session):
     assert db.get_agent_conversation_group_page("owner", "tenant", search="%_\\")['items'] == []
     params = session.execute.call_args_list[1].args[0].compile(dialect=postgresql.dialect()).params
     assert "%\\%\\_\\\\%" in params.values()
+
+
+def test_agent_group_name_keeps_soft_deleted_labels(session):
+    """The historical group label must survive Agent soft deletion."""
+    statement = db._agent_group_name(7, "tenant")
+    sql = str(statement.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}))
+    assert "coalesce" in sql and "display_name" in sql
+    assert "delete_flag" not in sql
+    assert "version_no = 0" in sql
+
+
+def test_group_query_marks_deleted_agents_without_hiding_their_name(session):
+    activity = datetime(2026, 10, 26, 8, 30)
+    deleted_row = _group_row(8, 8, activity, "Deleted agent", available=False, deleted=True)
+    live_row = _group_row(7, 7, activity, "Live agent")
+    session.execute.side_effect = [[], [deleted_row, live_row]]
+
+    result = db.get_agent_conversation_group_page("owner", "tenant", limit=2)
+
+    deleted, live = result["items"]
+    assert deleted["agent_name"] == "Deleted agent"
+    assert deleted["agent_deleted"] is True
+    assert deleted["agent_available"] is False
+    assert live["agent_deleted"] is False
+    assert live["agent_available"] is True
+    sql = str(session.execute.call_args_list[1].args[0].compile(
+        dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True}
+    ))
+    # The deletion marker is an EXISTS probe on soft-deleted draft rows.
+    assert "agent_deleted" in sql
+    assert "delete_flag = 'Y'" in sql
+
+
+def test_other_group_is_never_marked_deleted(session):
+    activity = datetime(2026, 10, 26, 8, 30)
+    session.execute.side_effect = [[], [_group_row(None, -1, activity, None)]]
+
+    result = db.get_agent_conversation_group_page("owner", "tenant", limit=1)
+
+    assert result["items"][0]["agent_deleted"] is False
+    assert result["items"][0]["agent_available"] is True
 
 
 @pytest.mark.parametrize("kind", ["group", "conversation"])

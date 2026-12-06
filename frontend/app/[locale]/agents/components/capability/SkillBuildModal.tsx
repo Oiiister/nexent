@@ -1,4 +1,7 @@
+// Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All rights reserved.
 "use client";
+import { hasRole } from "@/lib/roles";
+import { describeConversationRunError } from "@/lib/conversationRunError";
 
 import {
   useState,
@@ -22,7 +25,7 @@ import {
 } from "antd";
 import { Upload as UploadIcon, Trash2, MessageCircle, Box } from "lucide-react";
 import { extractSkillInfo } from "@/lib/skillFileUtils";
-import yaml from "js-yaml";
+import { conversationService } from "@/services/conversationService";
 import { type SkillFormData, type SkillFileContent } from "@/types/skill";
 import {
   fetchSkillsList,
@@ -50,6 +53,7 @@ import ResourceTagAssignmentModal from "@/components/tag/ResourceTagAssignmentMo
 import TagDefinitionManagementModal from "@/components/tag/TagDefinitionManagementModal";
 import { useTagDefinitions, useTagLibraries } from "@/hooks/useTagManagement";
 import { Nl2SkillChatPanel } from "../../../newchat/assistant-ui/nl2skill-chat-panel";
+import { readSkillDraftMetadata } from "@/lib/skillDraftMetadata";
 import type { Nl2SkillStreamEvent } from "../../../newchat/adapter/remote-chat-model-adapter";
 
 const { TextArea } = Input;
@@ -57,7 +61,6 @@ const { TextArea } = Input;
 const CAN_EDIT_ALL_ROLES: ReadonlySet<string> = new Set([
   USER_ROLES.SU,
   USER_ROLES.ADMIN,
-  USER_ROLES.SPEED,
   USER_ROLES.ASSET_OWNER,
 ]);
 
@@ -65,35 +68,11 @@ interface SkillBuildModalProps {
   isOpen: boolean;
   onCancel: () => void;
   onSuccess: () => void | Promise<void>;
+  onCreated?: (skillId: number) => void;
   editingSkill?: MyEditableSkillItem | null;
   onBeforeEditSave?: (skill: MyEditableSkillItem) => Promise<boolean>;
   zIndex?: number;
   initialTab?: "interactive" | "upload";
-}
-
-interface StreamedFrontmatter {
-  name: string;
-  description: string;
-  tags: string[];
-}
-
-function parseStreamedFrontmatter(content: string): StreamedFrontmatter | null {
-  try {
-    const parsed = yaml.load(content) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== "object") {
-      return null;
-    }
-    return {
-      name: typeof parsed.name === "string" ? parsed.name.trim() : "",
-      description:
-        typeof parsed.description === "string" ? parsed.description.trim() : "",
-      tags: Array.isArray(parsed.tags)
-        ? parsed.tags.filter((tag): tag is string => typeof tag === "string")
-        : [],
-    };
-  } catch {
-    return null;
-  }
 }
 
 function stripLeadingSkillFrontmatter(content: string): string {
@@ -151,6 +130,7 @@ export default function SkillBuildModal({
   isOpen,
   onCancel,
   onSuccess,
+  onCreated,
   editingSkill,
   onBeforeEditSave,
   zIndex = 1000,
@@ -160,7 +140,9 @@ export default function SkillBuildModal({
   const { user, getAccessibleGroupIds } = useAuthorizationContext();
   const [form] = Form.useForm<SkillFormData>();
   const isEditMode = Boolean(editingSkill);
-  const isAdmin = !!user?.role && CAN_EDIT_ALL_ROLES.has(user.role);
+  const creationConversationId = useRef<string | undefined>(undefined);
+  const savedCreatorSkillId = useRef<number | undefined>(undefined);
+  const isAdmin = hasRole(user, ...CAN_EDIT_ALL_ROLES);
   const isCreator =
     !isEditMode ||
     (!!editingSkill?.created_by &&
@@ -211,12 +193,11 @@ export default function SkillBuildModal({
   const [tagManagementOpen, setTagManagementOpen] = useState(false);
   const { data: tagLibraries } = useTagLibraries();
   const defaultTagLibrary =
-    tagLibraries?.find((library) => library.bucket_key === "default_resource") ??
-    null;
-  const {
-    data: tagDefinitions,
-    refresh: refreshTagDefinitions,
-  } = useTagDefinitions(defaultTagLibrary?.bucket_id ?? null);
+    tagLibraries?.find(
+      (library) => library.bucket_key === "default_resource"
+    ) ?? null;
+  const { data: tagDefinitions, refresh: refreshTagDefinitions } =
+    useTagDefinitions(defaultTagLibrary?.bucket_id ?? null);
 
   const [interactiveSkillName, setInteractiveSkillName] = useState<string>("");
 
@@ -228,7 +209,6 @@ export default function SkillBuildModal({
   const [isStreaming, setIsStreaming] = useState(false);
 
   const skillBodyBufferRef = useRef("");
-  const streamedBodyLengthRef = useRef(0);
   const streamHasDraftRef = useRef(false);
   const previousTabsRef = useRef<SkillFileContent[] | null>(null);
   const previousDraftFieldsRef = useRef<Partial<SkillFormData> | null>(null);
@@ -299,6 +279,8 @@ export default function SkillBuildModal({
 
   useEffect(() => {
     if (!isOpen) {
+      creationConversationId.current = undefined;
+      savedCreatorSkillId.current = undefined;
       setActiveTab(initialTab);
       setUploadFile(null);
       setInteractiveSkillName("");
@@ -310,7 +292,6 @@ export default function SkillBuildModal({
       setActiveSkillTab("SKILL.md");
       setIsStreaming(false);
       skillBodyBufferRef.current = "";
-      streamedBodyLengthRef.current = 0;
       streamHasDraftRef.current = false;
       previousTabsRef.current = null;
       previousDraftFieldsRef.current = null;
@@ -502,7 +483,7 @@ export default function SkillBuildModal({
           ...values,
           // Legacy flat tags are compatibility-only. Existing values are
           // preserved on edit; new assignments use the structured modal.
-          tags: isEditMode ? editingSkill?.tags ?? [] : [],
+          tags: isEditMode ? (editingSkill?.tags ?? []) : [],
           content,
           files: extraFiles.length > 0 ? extraFiles : undefined,
         } as SkillData,
@@ -510,9 +491,13 @@ export default function SkillBuildModal({
         onSuccess,
         closeModal,
         t,
-        isEditMode && editingSkill?.skill_id
-          ? { mode: "edit", skillId: editingSkill.skill_id }
-          : { mode: "create" }
+        (editingSkill?.skill_id ?? savedCreatorSkillId.current)
+          ? {
+              mode: "edit",
+              skillId: editingSkill?.skill_id ?? savedCreatorSkillId.current,
+              onSaved: bindSavedSkill,
+            }
+          : { mode: "create", onSaved: bindSavedSkill }
       );
     } catch (error) {
       log.error("Skill create/update error:", error);
@@ -554,7 +539,8 @@ export default function SkillBuildModal({
         allSkills,
         onSuccess,
         closeModal,
-        t
+        t,
+        onCreated
       );
     } finally {
       setIsSubmitting(false);
@@ -564,19 +550,6 @@ export default function SkillBuildModal({
   useEffect(() => {
     streamingTabsRef.current = skillTabs;
   }, [skillTabs]);
-
-  const parseAndApplyStreamedFrontmatter = (frontmatterYaml: string) => {
-    const parsed = parseStreamedFrontmatter(frontmatterYaml);
-    if (!parsed) return;
-    const updates: Partial<SkillFormData> = {};
-    if (parsed.name && !isEditMode) {
-      updates.name = parsed.name;
-      setInteractiveSkillName(parsed.name);
-    }
-    if (parsed.description) updates.description = parsed.description;
-    if (parsed.tags.length > 0) updates.tags = parsed.tags;
-    if (Object.keys(updates).length > 0) form.setFieldsValue(updates);
-  };
 
   const getDraftSnapshot = useCallback((): Record<string, unknown> => {
     const values = form.getFieldsValue();
@@ -613,7 +586,6 @@ export default function SkillBuildModal({
       : [{ path: "SKILL.md", content: "" }];
     streamHasDraftRef.current = true;
     skillBodyBufferRef.current = "";
-    streamedBodyLengthRef.current = 0;
     shouldAutoScrollRef.current = { "SKILL.md": true };
     streamingTabsRef.current = initialTabs;
     setSkillTabs(initialTabs);
@@ -630,36 +602,6 @@ export default function SkillBuildModal({
       streamingTabsRef.current = next;
       return next;
     });
-  };
-
-  const appendSkillBodyDelta = (content: string) => {
-    skillBodyBufferRef.current += content;
-    const normalized = skillBodyBufferRef.current.replace(/^\r?\n/, "");
-    if (!normalized.startsWith("---")) {
-      const delta = normalized.slice(streamedBodyLengthRef.current);
-      streamedBodyLengthRef.current = normalized.length;
-      if (delta) appendFileDelta("SKILL.md", delta);
-      return;
-    }
-
-    const frontmatterEnd = normalized.search(/\r?\n---(?:\r?\n|$)/);
-    if (frontmatterEnd < 0) {
-      parseAndApplyStreamedFrontmatter(
-        normalized.slice(3).replace(/^\r?\n/, "")
-      );
-      return;
-    }
-
-    const frontmatter = normalized
-      .slice(3, frontmatterEnd)
-      .replace(/^\r?\n/, "");
-    parseAndApplyStreamedFrontmatter(frontmatter);
-    const delimiter =
-      normalized.slice(frontmatterEnd).match(/^\r?\n---(?:\r?\n|$)/)?.[0] || "";
-    const body = normalized.slice(frontmatterEnd + delimiter.length);
-    const delta = body.slice(streamedBodyLengthRef.current);
-    streamedBodyLengthRef.current = body.length;
-    if (delta) appendFileDelta("SKILL.md", delta);
   };
 
   const rollbackDraftStream = () => {
@@ -681,10 +623,7 @@ export default function SkillBuildModal({
   };
 
   const handleAttemptRollback = (event: Nl2SkillStreamEvent): boolean => {
-    if (
-      event.type === "model_attempt_control" &&
-      event.phase === "rollback"
-    ) {
+    if (event.type === "model_attempt_control" && event.phase === "rollback") {
       rollbackDraftStream();
       return true;
     }
@@ -701,12 +640,20 @@ export default function SkillBuildModal({
       }
       if (handleAttemptRollback(event)) return;
 
-      if (event.type === "skill_body" || event.type === "file_content") {
+      if (event.type === "skill_metadata" || event.type === "skill_body" || event.type === "file_content") {
         beginDraftStream();
         setIsStreaming(true);
       }
-      if (event.type === "skill_body") {
-        appendSkillBodyDelta(event.content || "");
+      if (event.type === "skill_metadata") {
+        const metadata = readSkillDraftMetadata(event);
+        if (metadata) {
+          const { name, description, tags } = metadata;
+          if (!isEditMode) setInteractiveSkillName(name);
+          form.setFieldsValue({ ...(!isEditMode ? { name } : {}), description, tags });
+        }
+      } else if (event.type === "skill_body") {
+        skillBodyBufferRef.current += event.content || "";
+        appendFileDelta("SKILL.md", event.content || "");
       } else if (event.type === "file_content") {
         appendFileDelta(event.path || "file.txt", event.content || "");
       } else if (event.type === "done") {
@@ -721,7 +668,10 @@ export default function SkillBuildModal({
       } else if (event.type === "error") {
         targetedFilesRef.current = null;
         rollbackDraftStream();
-        message.error(t("skillManagement.message.chatError"));
+        message.error(
+          describeConversationRunError(event)?.text ??
+            t("skillManagement.message.chatError")
+        );
       } else if (event.type === "stream_closed") {
         if (streamHasDraftRef.current) rollbackDraftStream();
         setIsStreaming(false);
@@ -895,9 +845,27 @@ export default function SkillBuildModal({
       </div>
     );
   };
+  const bindSavedSkill = async (id: number) => {
+    if (!editingSkill && !savedCreatorSkillId.current) onCreated?.(id);
+    savedCreatorSkillId.current = id;
+    if (creationConversationId.current) {
+      await conversationService.bindTarget(
+        Number(creationConversationId.current),
+        {
+          type: "skill",
+          id,
+        }
+      );
+    }
+  };
+
   const renderChatPanel = () => (
     <Nl2SkillChatPanel
       getDraftSnapshot={getDraftSnapshot}
+      targetSkillId={editingSkill?.skill_id}
+      onConversationId={(id) => {
+        creationConversationId.current = id;
+      }}
       onStreamEvent={handleNl2SkillStreamEvent}
       language={i18n.language?.startsWith("en") ? "en" : "zh"}
       availableFiles={skillTabs.filter(
@@ -967,148 +935,148 @@ export default function SkillBuildModal({
 
   return (
     <>
-    <Modal
-      title={
-        <div>
-          <div className="text-xl font-semibold leading-7 text-slate-900 dark:text-slate-100">
-            {isEditMode
-              ? t("skillManagement.edit.title")
-              : t("skillManagement.title")}
+      <Modal
+        title={
+          <div>
+            <div className="text-xl font-semibold leading-7 text-slate-900 dark:text-slate-100">
+              {isEditMode
+                ? t("skillManagement.edit.title")
+                : t("skillManagement.title")}
+            </div>
+            <div className="mt-1 text-sm font-normal text-slate-500 dark:text-slate-400">
+              {isEditMode
+                ? t("skillManagement.edit.subtitle", { name: editingSkillName })
+                : t("skillManagement.create.subtitle")}
+            </div>
           </div>
-          <div className="mt-1 text-sm font-normal text-slate-500 dark:text-slate-400">
-            {isEditMode
-              ? t("skillManagement.edit.subtitle", { name: editingSkillName })
-              : t("skillManagement.create.subtitle")}
-          </div>
-        </div>
-      }
-      open={isOpen}
-      onCancel={handleModalClose}
-      destroyOnHidden
-      zIndex={zIndex}
-      centered
-      width="min(1180px, calc(100vw - 32px))"
-      styles={{
-        container: {
-          display: "flex",
-          flexDirection: "column",
-          maxHeight: modalViewportFrame,
-          overflow: "hidden",
-        },
-        body: {
-          display: "flex",
-          flex: "1 1 auto",
-          flexDirection: "column",
-          height: modalBodyFrame,
-          maxHeight: modalBodyFrame,
-          minHeight: 0,
-          overflow: "hidden",
-        },
-      }}
-      footer={[
-        <Button key="cancel" onClick={handleModalClose}>
-          {t("common.cancel")}
-        </Button>,
-        isEditMode || activeTab === "interactive" ? (
-          <Button
-            key="submit"
-            type="primary"
-            loading={isSubmitting}
-            onClick={handleManualSubmit}
-            disabled={
-              isEditMode && (isLoadingEditFiles || Boolean(editFilesError))
-            }
-          >
-            {getConfirmButtonText()}
-          </Button>
-        ) : (
-          <Button
-            key="submit"
-            type="primary"
-            loading={isSubmitting}
-            onClick={handleUploadSubmit}
-            disabled={
-              !uploadFile ||
-              !uploadExtractedSkillName.trim() ||
-              !uploadIsCreateMode
-            }
-          >
-            {getConfirmButtonText()}
-          </Button>
-        ),
-      ]}
-    >
-      <Tabs
-        activeKey={isEditMode ? "interactive" : activeTab}
-        onChange={(key) => {
-          if (!isEditMode) {
-            setActiveTab(key);
-          }
+        }
+        open={isOpen}
+        onCancel={handleModalClose}
+        destroyOnHidden
+        zIndex={zIndex}
+        centered
+        width="min(1180px, calc(100vw - 32px))"
+        styles={{
+          container: {
+            display: "flex",
+            flexDirection: "column",
+            maxHeight: modalViewportFrame,
+            overflow: "hidden",
+          },
+          body: {
+            display: "flex",
+            flex: "1 1 auto",
+            flexDirection: "column",
+            height: modalBodyFrame,
+            maxHeight: modalBodyFrame,
+            minHeight: 0,
+            overflow: "hidden",
+          },
         }}
-        items={visibleTabItems}
-        className="skill-build-tabs shrink-0"
+        footer={[
+          <Button key="cancel" onClick={handleModalClose}>
+            {t("common.cancel")}
+          </Button>,
+          isEditMode || activeTab === "interactive" ? (
+            <Button
+              key="submit"
+              type="primary"
+              loading={isSubmitting}
+              onClick={handleManualSubmit}
+              disabled={
+                isEditMode && (isLoadingEditFiles || Boolean(editFilesError))
+              }
+            >
+              {getConfirmButtonText()}
+            </Button>
+          ) : (
+            <Button
+              key="submit"
+              type="primary"
+              loading={isSubmitting}
+              onClick={handleUploadSubmit}
+              disabled={
+                !uploadFile ||
+                !uploadExtractedSkillName.trim() ||
+                !uploadIsCreateMode
+              }
+            >
+              {getConfirmButtonText()}
+            </Button>
+          ),
+        ]}
+      >
+        <Tabs
+          activeKey={isEditMode ? "interactive" : activeTab}
+          onChange={(key) => {
+            if (!isEditMode) {
+              setActiveTab(key);
+            }
+          }}
+          items={visibleTabItems}
+          className="skill-build-tabs shrink-0"
+        />
+        {isEditMode && !isEditContentReady ? (
+          <div className="flex min-h-0 flex-1 items-center justify-center">
+            <Spin spinning={isLoadingEditFiles}>
+              {editFilesError ? (
+                <p className="text-sm text-red-500">{editFilesError}</p>
+              ) : (
+                <div className="h-16 w-16" />
+              )}
+            </Spin>
+          </div>
+        ) : isEditMode || activeTab === "interactive" ? (
+          <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+            {renderChatPanel()}
+            {renderDraftPanel()}
+          </div>
+        ) : (
+          <div className="min-h-0 flex-1">{renderUploadTab()}</div>
+        )}
+        <style jsx global>{`
+          .skill-build-info-form .ant-form-item-label {
+            padding-bottom: 3px !important;
+          }
+
+          .skill-build-info-form .ant-form-item-label > label {
+            height: 20px;
+            color: #475569;
+            font-size: 12px;
+            line-height: 20px;
+          }
+
+          .expanded-file-editor textarea {
+            max-height: 70vh !important;
+            overflow-y: auto !important;
+            resize: none !important;
+          }
+        `}</style>
+      </Modal>
+      <ResourceTagAssignmentModal
+        open={assignTagsOpen}
+        onClose={() => {
+          setAssignTagsOpen(false);
+          setTagPreviewRefreshKey((current) => current + 1);
+        }}
+        resourceType="skill"
+        resourceId={String(editingSkill?.skill_id ?? "")}
+        definitions={tagDefinitions ?? []}
+        canEdit={editingSkill?.permission !== "READ_ONLY"}
+        onManageDefinitions={() => {
+          setTagManagementOpen(true);
+        }}
       />
-      {isEditMode && !isEditContentReady ? (
-        <div className="flex min-h-0 flex-1 items-center justify-center">
-          <Spin spinning={isLoadingEditFiles}>
-            {editFilesError ? (
-              <p className="text-sm text-red-500">{editFilesError}</p>
-            ) : (
-              <div className="h-16 w-16" />
-            )}
-          </Spin>
-        </div>
-      ) : isEditMode || activeTab === "interactive" ? (
-        <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
-          {renderChatPanel()}
-          {renderDraftPanel()}
-        </div>
-      ) : (
-        <div className="min-h-0 flex-1">{renderUploadTab()}</div>
-      )}
-      <style jsx global>{`
-        .skill-build-info-form .ant-form-item-label {
-          padding-bottom: 3px !important;
-        }
-
-        .skill-build-info-form .ant-form-item-label > label {
-          height: 20px;
-          color: #475569;
-          font-size: 12px;
-          line-height: 20px;
-        }
-
-        .expanded-file-editor textarea {
-          max-height: 70vh !important;
-          overflow-y: auto !important;
-          resize: none !important;
-        }
-      `}</style>
-    </Modal>
-    <ResourceTagAssignmentModal
-      open={assignTagsOpen}
-      onClose={() => {
-        setAssignTagsOpen(false);
-        setTagPreviewRefreshKey((current) => current + 1);
-      }}
-      resourceType="skill"
-      resourceId={String(editingSkill?.skill_id ?? "")}
-      definitions={tagDefinitions ?? []}
-      canEdit={editingSkill?.permission !== "READ_ONLY"}
-      onManageDefinitions={() => {
-        setTagManagementOpen(true);
-      }}
-    />
-    <TagDefinitionManagementModal
-      open={tagManagementOpen}
-      onClose={() => {
-        setTagManagementOpen(false);
-        void refreshTagDefinitions();
-      }}
-      bucketId={defaultTagLibrary?.bucket_id ?? 0}
-      bucketName={defaultTagLibrary?.bucket_name ?? ""}
-      canManage={editingSkill?.permission !== "READ_ONLY"}
-    />
+      <TagDefinitionManagementModal
+        open={tagManagementOpen}
+        onClose={() => {
+          setTagManagementOpen(false);
+          void refreshTagDefinitions();
+        }}
+        bucketId={defaultTagLibrary?.bucket_id ?? 0}
+        bucketName={defaultTagLibrary?.bucket_name ?? ""}
+        canManage={editingSkill?.permission !== "READ_ONLY"}
+      />
     </>
   );
 }

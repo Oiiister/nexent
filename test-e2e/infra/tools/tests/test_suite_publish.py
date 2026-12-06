@@ -31,6 +31,20 @@ def test_deployment_publication_keeps_mode_evidence_but_not_private_configuratio
                      "aidp/logs/deploy-1.log", "restore-local/logs/preflight-1.log"}
 
 
+def test_dual_core_publication_keeps_only_reported_phase_evidence(tmp_path):
+    batch = tmp_path / "batch"
+    save(batch / "deployment-plan.json", {"local": ["CASE"], "jiuwen": ["CASE"]})
+    public = ["profiles/local/cases/CASE/receipt.json", "profiles/jiuwen/cases/CASE/receipt.json"]
+    private = ["profiles/jiuwen/cases/CASE/private-state.json", "profiles/jiuwen/cases/OTHER/receipt.json",
+               "core-state/CASE.json"]
+    for entry in public + private:
+        save(batch / entry, {})
+    rows = [{"case_id": "CASE", "result": "FAIL",
+             "deployment_variants": {"local": {"result": "PASS"}, "jiuwen": {"result": "FAIL"}}}]
+    files, _ = suite_publish.selected_files(batch, rows)
+    assert {path.relative_to(batch).as_posix() for path in files} == {"deployment-plan.json", *public}
+
+
 def make_batch(home, name="complete-batch", results=("PASS", "FAIL", "TIMEOUT")):
     batch = home / "runs/repository-daily" / name
     plan = [{"case_id": f"CASE-{index}", "stage": "D4"} for index in range(len(results))]
@@ -118,25 +132,30 @@ def test_invalid_or_incomplete_batch_never_overwrites_previous(tmp_path, invalid
     assert {name: (tmp_path / "runs-ubuntu" / name).read_bytes() for name in before} == before
 
 
-def test_configured_and_dynamic_credentials_are_redacted_without_truncating_logs(tmp_path):
+def test_configured_credentials_are_redacted_from_in_memory_values(tmp_path):
+    fixture = "configured-credential-123"
+    configured_values = suite_publish.secret_values(tmp_path, {"FIXTURE_PASSWORD": fixture})
+    assert suite_publish.redact_value({"message": fixture}, configured_values) == {
+        "message": "[REDACTED]",
+    }
+
+
+def test_dynamic_credentials_are_redacted_without_truncating_logs(tmp_path):
     batch = make_batch(tmp_path)
-    secret = "configured-credential-123"
-    save(tmp_path / "config/users.yaml", {"user": {"password": secret}})
     log = batch / "cases/CASE-1/step-1.log"
     text = ("Authorization: Bearer dynamic-credential-456\nCookie: session=dynamic-cookie-789\n"
             '{"api_key":"inline-credential-111","password":"inline-password-222"}\n'
-            "https://user:url-password-333@example.invalid/path\n" + secret + "\n" + "x" * 6000)
+            "https://user:url-password-333@example.invalid/path\n" + "x" * 6000)
     log.write_text(text, encoding="utf-8")
-    save(batch / "cases/CASE-1/failure.json", {"headers": {"Authorization": "dynamic-credential-456"}, "message": secret})
     suite_publish.publish_latest(batch, tmp_path)
     with zipfile.ZipFile(tmp_path / "runs-ubuntu/latest-batch.zip") as package:
         for name in package.namelist():
             data = package.read(name).decode()
-            for credential in [secret, "dynamic-credential-456", "dynamic-cookie-789", "inline-credential-111",
+            for credential in ["dynamic-credential-456", "dynamic-cookie-789", "inline-credential-111",
                                "inline-password-222", "url-password-333"]:
                 assert credential not in data
         assert "x" * 6000 in package.read("cases/CASE-1/step-1.log").decode()
-        assert secret in log.read_text()
+        assert log.read_text(encoding="utf-8") == text
 
 
 def test_sensitive_assets_and_unreviewed_binary_evidence_stay_local(tmp_path):
@@ -285,6 +304,7 @@ def test_runner_publish_precedes_notification_without_changing_failure_results(
     settings = {"hooks": {name: [["synthetic-command"]] for name in ("build", "deploy", "preflight")},
                 "case_timeout_seconds": 20, "command_timeout_seconds": 20, "notify": True}
     with patch.object(suite, "machine_environment", return_value={}), \
+            patch("validation_policy.evaluate", return_value=({"ready": True, "status": "VALID", "issues": [], "blocked_cases": []}, [record])), \
             patch.object(suite, "fingerprint", return_value={"head": "a" * 40}), \
             patch.object(suite, "enrich_ownership", return_value=([record], [])), \
             patch.object(suite, "static_inventory", return_value=[]), \

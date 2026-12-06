@@ -8,30 +8,22 @@ from sqlalchemy import (
     Sequence,
     String,
     UniqueConstraint,
-    text,
 )
 
 
-from sqlalchemy.dialects.postgresql import JSONB
-
+from sqlalchemy.dialects.postgresql import ARRAY
 
 from management.db.base import SCHEMA, SimpleTableBase, TableBase
-
-
-class UserTenant(TableBase):
-    """
-    User and tenant relationship table
-    """
-    __tablename__ = "user_tenant_t"
-    __table_args__ = {"schema": SCHEMA}
-
-    user_tenant_id = Column(Integer, Sequence("user_tenant_t_user_tenant_id_seq", schema=SCHEMA),
-                            primary_key=True, nullable=False, doc="User tenant relationship ID, unique primary key")
-    user_id = Column(String(100), nullable=False, doc="User ID")
-    tenant_id = Column(String(100), nullable=False, doc="Tenant ID")
-    user_role = Column(
-        String(30), doc="User role: SUPER_ADMIN, ADMIN, DEV, USER")
-    user_email = Column(String(255), doc="User email address")
+from infrastructure.rdb.account_record import (
+    TenantGroupUser as TenantGroupUser,
+    UserAccount as UserAccount,
+    UserTenant as UserTenant,
+    TenantGroupInfo as TenantGroupInfo,
+)
+# The usage ledger backs northbound accounting from every exposing service,
+# so the model lives in the shared storage adapter layer. Re-exported here so
+# the existing management call sites keep working.
+from infrastructure.rdb.token_usage import UserTokenUsageLog as UserTokenUsageLog
 
 
 class PartnerMappingId(TableBase):
@@ -66,6 +58,8 @@ class TenantInvitationCode(TableBase):
                        doc="Tenant ID, foreign key")
     invitation_code = Column(String(100), nullable=False,
                              unique=True, doc="Invitation code")
+    roles = Column(ARRAY(String(30)), nullable=False,
+                   comment="Immutable built-in roles granted when this invitation is consumed")
     group_ids = Column(String, doc="Associated group IDs list")
     capacity = Column(Integer, nullable=False, default=1,
                       doc="Invitation code capacity")
@@ -89,34 +83,6 @@ class TenantInvitationRecord(TableBase):
     invitation_id = Column(Integer, nullable=False,
                            doc="Invitation ID, foreign key")
     user_id = Column(String(100), nullable=False, doc="User ID")
-
-
-class TenantGroupInfo(TableBase):
-    """
-    Tenant group information table
-    """
-    __tablename__ = "tenant_group_info_t"
-    __table_args__ = {"schema": SCHEMA}
-
-    group_id = Column(Integer, Sequence("tenant_group_info_t_group_id_seq", schema=SCHEMA),
-                      primary_key=True, nullable=False, doc="Group ID, primary key")
-    tenant_id = Column(String(100), nullable=False,
-                       doc="Tenant ID, foreign key")
-    group_name = Column(String(100), nullable=False, doc="Group name")
-    group_description = Column(String(500), doc="Group description")
-
-
-class TenantGroupUser(TableBase):
-    """
-    Tenant group user membership table
-    """
-    __tablename__ = "tenant_group_user_t"
-    __table_args__ = {"schema": SCHEMA}
-
-    group_user_id = Column(Integer, Sequence("tenant_group_user_t_group_user_id_seq", schema=SCHEMA),
-                           primary_key=True, nullable=False, doc="Group user ID, primary key")
-    group_id = Column(Integer, nullable=False, doc="Group ID, foreign key")
-    user_id = Column(String(100), nullable=False, doc="User ID, foreign key")
 
 
 class RolePermission(SimpleTableBase):
@@ -154,34 +120,6 @@ class UserTokenInfo(TableBase):
                      doc="User ID who owns this token")
 
 
-class UserTokenUsageLog(TableBase):
-    """
-    User token usage log table
-    """
-    __tablename__ = "user_token_usage_log_t"
-    __table_args__ = (
-        Index(
-            "ix_user_token_usage_active_token_time",
-            "token_id",
-            text("create_time DESC"),
-            postgresql_include=["token_usage_id"],
-            postgresql_where=text("delete_flag = 'N'"),
-        ),
-        {"schema": SCHEMA},
-    )
-
-    token_usage_id = Column(Integer, Sequence("user_token_usage_log_t_token_usage_id_seq", schema=SCHEMA),
-                            primary_key=True, nullable=False, doc="Token usage log ID, unique primary key")
-    token_id = Column(Integer, nullable=False,
-                      doc="Foreign key to user_token_info_t.token_id")
-    call_function_name = Column(
-        String(100), doc="API function name being called")
-    related_id = Column(
-        Integer, doc="Related resource ID (e.g., conversation_id)")
-    meta_data = Column(
-        JSONB, doc="Additional metadata for this usage log entry, stored as JSON")
-
-
 class UserOAuthAccount(TableBase):
     __tablename__ = "user_oauth_account_t"
     __table_args__ = (
@@ -197,7 +135,7 @@ class UserOAuthAccount(TableBase):
         nullable=False,
         doc="OAuth account ID, primary key",
     )
-    user_id = Column(String(100), nullable=False, doc="Supabase user UUID")
+    user_id = Column(String(100), nullable=False, doc="Platform user UUID")
     provider = Column(
         String(30), nullable=False, doc="OAuth provider name: github, wechat, gde, link_app"
     )
@@ -228,7 +166,7 @@ class UserCasSession(TableBase):
         doc="CAS session record ID",
     )
     session_id = Column(String(100), nullable=False, unique=True, doc="JWT session ID")
-    user_id = Column(String(100), nullable=False, doc="Supabase user UUID")
+    user_id = Column(String(100), nullable=False, doc="Platform user UUID")
     cas_user_id = Column(String(200), nullable=False, doc="User ID from CAS")
     cas_session_index = Column(String(500), doc="CAS SessionIndex or service ticket")
     status = Column(String(30), nullable=False, default="active", doc="active/revoked")

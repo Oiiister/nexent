@@ -1,12 +1,10 @@
 // Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All rights reserved.
-
 "use client";
 
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Dropdown, Avatar, Spin, Button, Tag, ConfigProvider } from "antd";
 import {
-  Activity,
   Check,
   ChevronRight,
   ArrowUpRight,
@@ -85,8 +83,8 @@ export function AvatarDropdown({
 
   const getRoleDisplayName = (role: string) => {
     switch (role) {
-      case USER_ROLES.SPEED:
-        return t("auth.speed");
+      case USER_ROLES.OPS:
+        return t("user.role.ops");
       case USER_ROLES.SU:
         return t("auth.su");
       case USER_ROLES.ADMIN:
@@ -132,7 +130,9 @@ export function AvatarDropdown({
                   {identity}
                 </div>
                 <Tag className="!m-0 !h-[15px] w-fit !border-0 !bg-[color-mix(in_oklab,lab(46.9268%_13.7028_-69.7937)_10%,transparent)] !px-1.5 !py-0.5 !text-[11px] !leading-[11px] !text-[lab(46.9268%_13.7028_-69.7937)]">
-                  {getRoleDisplayName(user.role)}
+                  {(user.roles ?? [user.role])
+                    .map(getRoleDisplayName)
+                    .join(" / ")}
                 </Tag>
               </div>
             </div>
@@ -242,10 +242,14 @@ export function AvatarDropdown({
           {
             key: "monitoring",
             className: "account-menu-secondary",
-            icon: <Activity size={20} />,
             label: (
               <a href={monitoringUrl} target="_blank" rel="noopener noreferrer">
-                {t("monitoring.topbar.openDashboard")}
+                {t("accountMenu.openThirdPartyMonitoringDashboard")}
+                <ArrowUpRight
+                  size={12}
+                  className="ml-0.5 inline-block align-middle opacity-60"
+                  aria-hidden="true"
+                />
               </a>
             ),
           },
@@ -374,31 +378,28 @@ export function AvatarDropdown({
               }
             />
           )
-        ) : (
+        ) : rail ? (
           <Button
             type="text"
             aria-label={t("accountMenu.open")}
-            icon={rail ? undefined : <UserRound size={18} />}
-            shape={rail ? undefined : "circle"}
-            className={
-              rail
-                ? `group !flex !h-11 !w-full !justify-start !gap-0 overflow-hidden rounded-lg !p-0 !pr-2 !text-[var(--navigation-muted)] transition-colors duration-150 ease-out hover:!bg-[var(--navigation-hover)] hover:!text-[var(--navigation-foreground)] focus-visible:!text-[var(--navigation-foreground)] ${dropdownOpen ? "!bg-[var(--navigation-selected)] !text-[var(--navigation-foreground)]" : ""}`
-                : undefined
-            }
+            className={`group !flex !h-11 !w-full !justify-start !gap-0 overflow-hidden rounded-lg !p-0 !pr-2 !text-[var(--navigation-muted)] transition-colors duration-150 ease-out hover:!bg-[var(--navigation-hover)] hover:!text-[var(--navigation-foreground)] focus-visible:!text-[var(--navigation-foreground)] ${dropdownOpen ? "!bg-[var(--navigation-selected)] !text-[var(--navigation-foreground)]" : ""}`}
           >
-            {rail && (
-              <>
-                <span className="flex h-11 w-12 shrink-0 items-center justify-center">
-                  <UserRound size={20} />
-                </span>
-                <NavigationRailLabel
-                  expanded={expanded}
-                  label={t("auth.notLoggedIn")}
-                  selected={dropdownOpen}
-                />
-              </>
-            )}
+            <span className="flex h-11 w-12 shrink-0 items-center justify-center">
+              <UserRound size={20} />
+            </span>
+            <NavigationRailLabel
+              expanded={expanded}
+              label={t("auth.notLoggedIn")}
+              selected={dropdownOpen}
+            />
           </Button>
+        ) : (
+          <Button
+            type="text"
+            shape="circle"
+            aria-label={t("accountMenu.open")}
+            icon={<UserRound size={18} />}
+          />
         )}
       </Dropdown>
     </ConfigProvider>

@@ -8,7 +8,7 @@ from datetime import datetime
 import pytest
 from sqlalchemy import delete, insert, select
 
-from management.db.client import get_db_session
+from infrastructure.rdb.client import get_db_session
 from management.db.models import ModelRecord
 from management.db.model.repository import fail_detecting_models_on_startup
 
@@ -72,7 +72,7 @@ def test_rel_auto_d7fd61217390a8ee_fail_detecting_models_on_startup(caplog):
 
         for key in ('A1', 'A2'):
             status, update_time = rows[_model_name(key)]
-            assert status == 'unavailable'
+            assert status == 'not_detected'
             assert update_time is not None
             assert update_time > OLD_TIMESTAMP
 

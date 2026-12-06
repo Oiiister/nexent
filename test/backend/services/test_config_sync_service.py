@@ -30,18 +30,19 @@ minio_config_mock.validate = MagicMock()
 if 'consts' in sys.modules and not hasattr(sys.modules['consts'], '__path__'):
     sys.modules.pop('consts', None)
 
-database_client_module = types.ModuleType('management.db.client')
+database_client_module = types.ModuleType('infrastructure.rdb.client')
 database_client_module.MinioClient = MagicMock()
 database_client_module.minio_client = minio_client_mock
 database_client_module.as_dict = MagicMock(side_effect=lambda value: value)
 database_client_module.db_client = MagicMock()
 database_client_module.db_client.clean_string_values = MagicMock(side_effect=lambda value: value)
 database_client_module.get_db_session = MagicMock()
-sys.modules['management.db.client'] = database_client_module
+sys.modules['infrastructure.rdb.client'] = database_client_module
+sys.modules["infrastructure.object_storage.client"] = sys.modules["infrastructure.rdb.client"]
 from test.common.database_stubs import install_serialization_stub
-install_serialization_stub(sys.modules["management.db.client"])
+install_serialization_stub(sys.modules["infrastructure.rdb.client"])
 from test.common.database_stubs import install_serialization_stub
-install_serialization_stub(sys.modules["management.db.client"])
+install_serialization_stub(sys.modules["infrastructure.rdb.client"])
 database_package = importlib.import_module('management.db')
 setattr(database_package, 'client', database_client_module)
 database_model_management_module = types.ModuleType('management.db.model.repository')
@@ -49,7 +50,7 @@ database_model_management_module.get_model_by_model_id = MagicMock()
 database_model_management_module.get_model_id_by_display_name = MagicMock()
 database_model_management_module.get_model_records = MagicMock(return_value=[])
 sys.modules['management.db.model.repository'] = database_model_management_module
-backend_database_client_module = sys.modules.get('management.db.client')
+backend_database_client_module = sys.modules.get('infrastructure.rdb.client')
 if backend_database_client_module is not None and not hasattr(backend_database_client_module, 'minio_client'):
     backend_database_client_module.minio_client = minio_client_mock
 
@@ -57,15 +58,15 @@ patch('nexent.storage.storage_client_factory.create_storage_client_from_config',
       return_value=storage_client_mock).start()
 patch('nexent.storage.minio_config.MinIOStorageConfig',
       return_value=minio_config_mock).start()
-patch('management.db.client.MinioClient',
+patch('infrastructure.object_storage.client.MinioClient',
       return_value=minio_client_mock).start()
-patch('management.db.client.MinioClient', return_value=minio_client_mock).start()
-patch('management.db.client.minio_client', minio_client_mock, create=True).start()
+patch('infrastructure.object_storage.client.MinioClient', return_value=minio_client_mock).start()
+patch('infrastructure.object_storage.client.minio_client', minio_client_mock, create=True).start()
 patch('elasticsearch.Elasticsearch', return_value=MagicMock()).start()
 
 # Import backend modules after all patches are applied
 # Use additional context manager to ensure MinioClient is properly mocked during import
-with patch('management.db.client.MinioClient', return_value=minio_client_mock), \
+with patch('infrastructure.object_storage.client.MinioClient', return_value=minio_client_mock), \
         patch('nexent.storage.minio_config.MinIOStorageConfig', return_value=minio_config_mock):
     from management.services.configuration.tenant.service import (
         handle_model_config,
@@ -1250,7 +1251,8 @@ class TestLoadConfigImpl:
 
         # Verify successful config
         assert result["llm"]["displayName"] == "Test LLM"
-        assert result["llm"]["apiConfig"]["apiKey"] == "test-api-key"
+        assert result["llm"]["apiConfig"]["apiKey"] == ""
+        assert result["llm"]["apiConfig"]["hasApiKey"] is True
 
         # Verify failed config was handled gracefully
         assert result["embedding"]["name"] == ""
@@ -1304,7 +1306,8 @@ class TestLoadConfigImpl:
 
         # Verify successful configs
         assert result["llm"]["displayName"] == "GPT-4"
-        assert result["llm"]["apiConfig"]["apiKey"] == "test-key"
+        assert result["llm"]["apiConfig"]["apiKey"] == ""
+        assert result["llm"]["apiConfig"]["hasApiKey"] is True
 
         # Verify no warnings were logged (all successful)
         service_mocks['logger'].warning.assert_not_called()
@@ -1610,6 +1613,7 @@ class TestBuildModelConfig:
             "displayName": "",
             "apiConfig": {
                 "apiKey": "",
+                "hasApiKey": False,
                 "modelUrl": ""
             }
         }
@@ -1622,6 +1626,7 @@ class TestBuildModelConfig:
             "displayName": "",
             "apiConfig": {
                 "apiKey": "",
+                "hasApiKey": False,
                 "modelUrl": ""
             }
         }
@@ -1646,7 +1651,8 @@ class TestBuildModelConfig:
         # Assert
         assert result["name"] == "gpt-4"
         assert result["displayName"] == "GPT-4"
-        assert result["apiConfig"]["apiKey"] == "test-api-key"
+        assert result["apiConfig"]["apiKey"] == ""
+        assert result["apiConfig"]["hasApiKey"] is True
         assert result["apiConfig"]["modelUrl"] == "https://api.openai.com"
         # Should not have dimension field for non-embedding models
         assert "dimension" not in result
@@ -1671,7 +1677,8 @@ class TestBuildModelConfig:
         # Assert
         assert result["name"] == "text-embedding-ada-002"
         assert result["displayName"] == "Ada Embeddings"
-        assert result["apiConfig"]["apiKey"] == "test-api-key"
+        assert result["apiConfig"]["apiKey"] == ""
+        assert result["apiConfig"]["hasApiKey"] is True
         assert result["apiConfig"]["modelUrl"] == "https://api.openai.com"
         # Should have dimension field for embedding models
         assert result["dimension"] == 1536
@@ -1696,7 +1703,8 @@ class TestBuildModelConfig:
         # Assert
         assert result["name"] == "text-embedding-3-small"
         assert result["displayName"] == "Multi Ada Embeddings"
-        assert result["apiConfig"]["apiKey"] == "test-api-key"
+        assert result["apiConfig"]["apiKey"] == ""
+        assert result["apiConfig"]["hasApiKey"] is True
         assert result["apiConfig"]["modelUrl"] == "https://api.openai.com"
         # Should have dimension field for multi_embedding models
         assert result["dimension"] == 768
@@ -1743,7 +1751,8 @@ class TestBuildModelConfig:
         # Assert
         assert result["name"] == "test-embedding"
         assert result["displayName"] == "Test Embedding"
-        assert result["apiConfig"]["apiKey"] == "test-key"
+        assert result["apiConfig"]["apiKey"] == ""
+        assert result["apiConfig"]["hasApiKey"] is True
         assert result["apiConfig"]["modelUrl"] == "https://test.com"
         # Should have dimension field with default value 0
         assert result["dimension"] == 0
@@ -1767,7 +1776,8 @@ class TestBuildModelConfig:
         # Assert
         assert result["name"] == "test-model"
         assert result["displayName"] == "Test Model"
-        assert result["apiConfig"]["apiKey"] == "test-key"
+        assert result["apiConfig"]["apiKey"] == ""
+        assert result["apiConfig"]["hasApiKey"] is True
         # Should have dimension since model_type contains 'embedding'
         assert result["dimension"] == 512
 

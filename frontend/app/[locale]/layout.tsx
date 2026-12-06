@@ -3,11 +3,9 @@
 import type { Metadata } from "next";
 import React, { ReactNode } from "react";
 import { RootProvider } from "@/components/providers/rootProvider";
-import { DeploymentProvider } from "@/components/providers/deploymentProvider";
 import { ThemeProvider as NextThemesProvider } from "next-themes";
 import { ClientLayout } from "./layout.client";
 import I18nProviderWrapper from "@/components/providers/I18nProviderWrapper";
-import { publicAsset } from "@/lib/publicAsset";
 
 import "@/styles/globals.css";
 import "@/styles/react-markdown.css";
@@ -23,17 +21,10 @@ export async function generateMetadata({
 }): Promise<Metadata> {
   const { locale } = await params;
   const isZh = locale === "zh";
-  const icon = publicAsset("/modelengine-logo.png");
   return {
-    title: "Nexent",
     description: isZh
       ? "一个强大的 AI 智能体平台，支持智能对话与流程自动化"
       : "A powerful AI agent platform for intelligent conversations and automation",
-    icons: {
-      icon,
-      shortcut: icon,
-      apple: icon,
-    },
   };
 }
 
@@ -47,7 +38,7 @@ export default async function RootLayout({
   const { locale } = await params;
 
   return (
-    <html lang="zh" suppressHydrationWarning>
+    <html lang={locale === "en" ? "en" : "zh"} suppressHydrationWarning>
       <body className="font-sans">
         <NextThemesProvider
           attribute="class"
@@ -55,11 +46,9 @@ export default async function RootLayout({
           disableTransitionOnChange
         >
           <I18nProviderWrapper locale={locale}>
-            <DeploymentProvider>
-              <RootProvider>
-                <ClientLayout>{children}</ClientLayout>
-              </RootProvider>
-            </DeploymentProvider>
+            <RootProvider>
+              <ClientLayout>{children}</ClientLayout>
+            </RootProvider>
           </I18nProviderWrapper>
         </NextThemesProvider>
       </body>

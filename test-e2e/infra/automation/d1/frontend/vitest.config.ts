@@ -11,7 +11,10 @@ const frontend = path.join(repo, "frontend");
 const productModules = process.env.NEXENT_TEST_FRONTEND_MODULES || path.join(frontend, "node_modules");
 const testNodeModules = path.resolve(__dirname, "node_modules");
 
+const caseCacheDir = process.env.NEXENT_D1_VITE_CACHE_DIR;
+
 export default defineConfig({
+  cacheDir: caseCacheDir,
   server: {
     fs: {
       allow: [path.resolve(__dirname), repo],
@@ -47,6 +50,7 @@ export default defineConfig({
       { find: /^react-shiki$/, replacement: path.join(testNodeModules, "react-shiki") },
       { find: /^@assistant-ui\/core\/internal$/, replacement: path.join(testNodeModules, "@assistant-ui/core/dist/internal.js") },
       { find: /^@assistant-ui\/react$/, replacement: path.join(testNodeModules, "@assistant-ui/react") },
+      { find: /^@assistant-ui\/core\/internal$/, replacement: path.join(testNodeModules, "@assistant-ui/core/dist/internal.js") },
       { find: /^@assistant-ui\/react-markdown$/, replacement: path.join(testNodeModules, "@assistant-ui/react-markdown") },
       // Preview imports are analyzed even when an AIDP test does not open a
       // document. Use the isolated, locked dependencies rather than host drift.
@@ -72,6 +76,7 @@ export default defineConfig({
           /[/\\]@floating-ui[/\\]/, "framer-motion", "motion-dom", "motion-utils"],
       },
     },
+    maxWorkers: caseCacheDir ? 1 : undefined,
     globals: true,
     environment: "jsdom",
     setupFiles: [path.resolve(__dirname, "setup.ts")],

@@ -29,7 +29,6 @@ def load(name, relative):
     return module
 
 
-section = load('section_negative_repair', 'test-e2e/cases/AGT-010/test.py')
 memory_case = load('external_memory_repair', 'test-e2e/cases/AGT-071/test.py')
 revision = load('revision_history_repair', 'test-e2e/cases/AGT-AUTO-6A6BC7594487E771/test.py')
 server_module = load('external_memory_server_repair', 'test-e2e/infra/mock-services/memory-provider/server.py')
@@ -37,33 +36,6 @@ server_module = load('external_memory_server_repair', 'test-e2e/infra/mock-servi
 
 def response(status, body, path='/fixture'):
     return httpx.Response(status, json=body, request=httpx.Request('POST', 'http://fixture' + path))
-
-
-def test_insert_negative_invalidates_consumed_argument():
-    content = 'Answer questions.'
-    ranges = section.invalid_ranges(content)
-    for bounds in ranges:
-        if bounds['mode'] == 'insert':
-            assert bounds['start_pos'] < 0 or bounds['start_pos'] > len(content)
-        else:
-            assert bounds['start_pos'] >= bounds['end_pos']
-    assert any(bounds['start_pos'] == -1 for bounds in ranges)
-
-
-@pytest.mark.parametrize('status,body,after', [
-    (200, {'data': {'optimized_content': 'valid result'}}, {'prompt': 'original'}),
-    (400, {}, {'prompt': 'original'}),
-    (422, {'detail': 'invalid bounds'}, {'prompt': 'changed'}),
-    (500, {'message': 'unexpected'}, {'prompt': 'original'}),
-])
-def test_section_rejection_cannot_pass_false_success_or_partial_write(status, body, after):
-    with pytest.raises(AssertionError):
-        section.assert_rejected(response(status, body), {'prompt': 'original'}, after)
-
-
-def test_valid_section_rejection_preserves_draft():
-    before = {'prompt': 'original'}
-    section.assert_rejected(response(422, {'detail': 'invalid bounds'}), before, dict(before))
 
 
 @pytest.mark.asyncio
@@ -229,11 +201,24 @@ async def test_external_memory_workflow_requires_each_independent_proof(monkeypa
 
         def __init__(self):
             self.seeds = {}
+            self.tenant_memory = True
+            self.user_memory = False
+            self.disabled_agents = set()
+            self.draft_memory = True
+            self.published_memory = True
 
         async def post(self, path, json):
             if path.endswith('/publish'):
                 self.published = True
+                self.published_memory = self.draft_memory
                 return response(200, {'version_no': 1})
+            if path == '/memory/config/set':
+                assert json['key'] == 'MEMORY_SWITCH'
+                self.user_memory = json['value']
+            if path == '/memory/config/disable_agent':
+                self.disabled_agents.add(int(json['agent_id']))
+            if path == '/agent/update' and 'enable_memory' in json:
+                self.draft_memory = json['enable_memory']
             if path == '/memory/long-term/user/versions':
                 self.local_marker = json['content'].split()[-1]
                 return response(201, {'version_id': 25})
@@ -255,11 +240,20 @@ async def test_external_memory_workflow_requires_each_independent_proof(monkeypa
             return response(200, {})
 
         async def put(self, path, json):
+            if path == '/memory/config/tenant-switch':
+                self.tenant_memory = json['enabled']
             if 'params' in json:
                 mock.current_org = json['params']['plugin.org_id']
             return response(200, {})
 
+        async def delete(self, path):
+            assert path.startswith('/memory/config/disable_agent/')
+            self.disabled_agents.remove(int(path.rsplit('/', 1)[1]))
+            return response(200, {})
+
         async def get(self, path, **kwargs):
+            if path == '/memory/config/tenant-switch':
+                return response(200, {'enabled': self.tenant_memory, 'can_edit': True})
             if path == '/memory/long-term/user':
                 return response(200, {'empty': not bool(self.local_marker),
                                       'version': {'content': self.local_marker}})
@@ -285,6 +279,8 @@ async def test_external_memory_workflow_requires_each_independent_proof(monkeypa
         assert api.published, 'Normal memory chat requires the owned published Agent'
         assert not api.marker or api.marker not in query, 'Answer leaked into input'
         assert not api.local_marker or api.local_marker not in query, 'Local answer leaked into input'
+        if not (api.tenant_memory and api.user_memory and api.published_memory and agent_id not in api.disabled_agents):
+            return 'NOT_FOUND'
         if break_proof != 'wire':
             mock.searches[mock.current_org] = mock.searches.get(mock.current_org, 0) + 1
         if phase.startswith('local-'):

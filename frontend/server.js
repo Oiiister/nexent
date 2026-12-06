@@ -2,6 +2,7 @@
 
 import { fileURLToPath } from "node:url";
 import { createServer } from "node:http";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -13,6 +14,7 @@ import multiparty from "multiparty";
 import dotenv from "dotenv";
 import { BASE_PATH } from "./base-path.mjs";
 import { buildPublicFrontendConfig } from "./base-path.mjs";
+import { installServerFileLogging } from "./server-file-logging.mjs";
 import {
   ensureDir,
   readLocaleConfig,
@@ -24,6 +26,8 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const dev = process.env.NODE_ENV !== "production";
 let nextConfig;
+
+installServerFileLogging(process.env.WEB_LOG_DIR);
 
 if (!dev) {
   nextConfig = JSON.parse(
@@ -87,6 +91,26 @@ const PROJECT_CONFIG_ASSETS = {
     relativePath: "modelengine-logo2.png",
     contentType: "image/png",
   },
+  "/browser-tab-logo.png": {
+    relativePath: "browser-tab-logo.png",
+    fallbackRelativePath: "modelengine-logo.png",
+    contentType: "image/png",
+  },
+  "/browser-tab-logo.jpg": {
+    relativePath: "browser-tab-logo.jpg",
+    fallbackRelativePath: "modelengine-logo.png",
+    contentType: "image/jpeg",
+  },
+  "/home-logo.png": {
+    relativePath: "home-logo.png",
+    fallbackRelativePath: "modelengine-logo.png",
+    contentType: "image/png",
+  },
+  "/home-logo.jpg": {
+    relativePath: "home-logo.jpg",
+    fallbackRelativePath: "modelengine-logo.png",
+    contentType: "image/jpeg",
+  },
   "/locales/zh/custom.json": {
     relativePath: path.join("locales", "zh", "custom.json"),
     contentType: "application/json; charset=utf-8",
@@ -142,15 +166,17 @@ const COOKIE_NAMES = {
   ACCESS_TOKEN: "nexent_access_token",
   REFRESH_TOKEN: "nexent_refresh_token",
   EXPIRES_AT: "nexent_token_expires_at",
+  SCOPE: "nexent_session_scope",
+  SIGNED_OUT: "nexent_signed_out",
   OAUTH_PENDING: "nexent_oauth_pending",
 };
 
-const isProduction = process.env.NODE_ENV === "production";
+const authCookieSecure = process.env.NEXENT_AUTH_COOKIE_SECURE !== "false";
 
 function buildCookieOptions(httpOnly) {
   return {
     httpOnly,
-    secure: false, // cookie can be send through http
+    secure: authCookieSecure,
     sameSite: "lax",
     path: BASE_PATH || "/",
   };
@@ -162,37 +188,83 @@ function appendSetCookies(res, cookies) {
   res.setHeader("Set-Cookie", [...existingCookies, ...cookies].filter(Boolean));
 }
 
-function setAuthCookies(res, session) {
+const SESSION_SCOPE_MAX_AGE = 7 * 24 * 60 * 60;
+const CAS_SCOPE_MAX_AGE = 400 * 24 * 60 * 60;
+
+function sessionCookieScope(cookies) {
+  const value = cookies[COOKIE_NAMES.SCOPE];
+  return /^(?:cas-)?[a-f0-9]{32}$/.test(value ?? "") ? value : "";
+}
+
+function scopedCookieName(name, scope) {
+  return scope ? `${name}_${scope}` : name;
+}
+
+function getSessionCookie(cookies, name) {
+  const scope = sessionCookieScope(cookies);
+  if (cookies[scopedCookieName(COOKIE_NAMES.SIGNED_OUT, scope)]) {
+    return undefined;
+  }
+  return cookies[scopedCookieName(name, scope)];
+}
+
+// Use the already validated CAS response subject only to bind the browser write
+// to the account that sent the request. Gateway still validates all credentials.
+function sessionSubject(token) {
+  try {
+    return JSON.parse(Buffer.from(token.split(".")[1], "base64url")).sub;
+  } catch {
+    return undefined;
+  }
+}
+
+function withoutLegacyAccessCookie(header, cookies) {
+  if (!sessionCookieScope(cookies) && !cookies[COOKIE_NAMES.SIGNED_OUT]) {
+    return header;
+  }
+  return (header ?? "")
+    .split(";")
+    .filter((entry) => !entry.trimStart().startsWith(`${COOKIE_NAMES.ACCESS_TOKEN}=`))
+    .join(";");
+}
+
+function setAuthCookies(res, session, scope = "") {
   const cookies = [];
 
-  const expiresInSeconds = session.expires_in_seconds || 3600;
-
-  const refreshTokenMaxAge = expiresInSeconds * 10;
+  const now = Math.floor(Date.now() / 1000);
+  const expiresInSeconds = session.expires_at
+    ? Math.max(0, session.expires_at - now)
+    : session.expires_in_seconds || 3600;
+  const refreshTokenMaxAge = session.refresh_expires_at
+    ? Math.max(0, session.refresh_expires_at - now)
+    : 0;
 
   if (session.access_token) {
     cookies.push(
-      cookie.serialize(COOKIE_NAMES.ACCESS_TOKEN, session.access_token, {
-        ...buildCookieOptions(true),
-        maxAge: expiresInSeconds, // Use backend-provided value
-      })
+      cookie.serialize(
+        scopedCookieName(COOKIE_NAMES.ACCESS_TOKEN, scope),
+        session.access_token,
+        { ...buildCookieOptions(true), maxAge: expiresInSeconds }
+      )
     );
   }
 
-  if (session.refresh_token) {
-    cookies.push(
-      cookie.serialize(COOKIE_NAMES.REFRESH_TOKEN, session.refresh_token, {
-        ...buildCookieOptions(true),
-        maxAge: refreshTokenMaxAge, // 10x access token lifetime
-      })
-    );
-  }
+  const canRefresh = Boolean(session.refresh_token && refreshTokenMaxAge > 0);
+  cookies.push(
+    cookie.serialize(
+      scopedCookieName(COOKIE_NAMES.REFRESH_TOKEN, scope),
+      canRefresh ? session.refresh_token : "",
+      { ...buildCookieOptions(true), maxAge: canRefresh ? refreshTokenMaxAge : 0 }
+    )
+  );
 
   if (session.expires_at) {
     cookies.push(
-      cookie.serialize(COOKIE_NAMES.EXPIRES_AT, String(session.expires_at), {
-        ...buildCookieOptions(false), // readable by frontend JS
-        maxAge: expiresInSeconds, // Same as access token
-      })
+      cookie.serialize(
+        scopedCookieName(COOKIE_NAMES.EXPIRES_AT, scope),
+        String(session.expires_at),
+        { ...buildCookieOptions(false), maxAge: expiresInSeconds }
+      )
     );
   }
 
@@ -201,23 +273,41 @@ function setAuthCookies(res, session) {
   }
 }
 
-function clearAuthCookies(res) {
-  const expired = { maxAge: 0, path: "/" };
-  res.setHeader("Set-Cookie", [
-    cookie.serialize(COOKIE_NAMES.ACCESS_TOKEN, "", {
-      ...expired,
-      httpOnly: true,
-    }),
-    cookie.serialize(COOKIE_NAMES.REFRESH_TOKEN, "", {
-      ...expired,
-      httpOnly: true,
-    }),
-    cookie.serialize(COOKIE_NAMES.EXPIRES_AT, "", expired),
-    cookie.serialize(COOKIE_NAMES.OAUTH_PENDING, "", {
-      ...expired,
-      httpOnly: true,
-    }),
-  ]);
+function expireSessionCookies(res, scope) {
+  const httpOnly = [COOKIE_NAMES.ACCESS_TOKEN, COOKIE_NAMES.REFRESH_TOKEN];
+  const expired = [...httpOnly, COOKIE_NAMES.EXPIRES_AT].map((name) =>
+    cookie.serialize(scopedCookieName(name, scope), "", {
+      ...buildCookieOptions(httpOnly.includes(name)),
+      maxAge: 0,
+    })
+  );
+  appendSetCookies(res, expired);
+}
+
+function clearAuthCookies(res, scope = "") {
+  expireSessionCookies(res, scope);
+  // A delayed renewal for this scope can no longer restore a signed-out session.
+  appendSetCookies(res, [cookie.serialize(scopedCookieName(COOKIE_NAMES.SIGNED_OUT, scope), "1", {
+    ...buildCookieOptions(false),
+    maxAge: SESSION_SCOPE_MAX_AGE,
+  })]);
+  clearPendingOAuthCookie(res);
+}
+
+function startBrowserSession(res, session, previousScope, isCas) {
+  const scope = (isCas ? "cas-" : "") + randomBytes(16).toString("hex");
+  expireSessionCookies(res, previousScope);
+  if (previousScope) {
+    appendSetCookies(res, [cookie.serialize(scopedCookieName(COOKIE_NAMES.SIGNED_OUT, previousScope), "", {
+      ...buildCookieOptions(false),
+      maxAge: 0,
+    })]);
+  }
+  appendSetCookies(res, [cookie.serialize(COOKIE_NAMES.SCOPE, scope, {
+    ...buildCookieOptions(false),
+    maxAge: isCas ? CAS_SCOPE_MAX_AGE : SESSION_SCOPE_MAX_AGE,
+  })]);
+  setAuthCookies(res, session, scope);
 }
 
 function setPendingOAuthCookie(res, pendingToken) {
@@ -232,9 +322,8 @@ function setPendingOAuthCookie(res, pendingToken) {
 function clearPendingOAuthCookie(res) {
   appendSetCookies(res, [
     cookie.serialize(COOKIE_NAMES.OAUTH_PENDING, "", {
+      ...buildCookieOptions(true),
       maxAge: 0,
-      path: "/",
-      httpOnly: true,
     }),
   ]);
 }
@@ -248,20 +337,11 @@ function parseCookies(req) {
   return cookie.parse(req.headers.cookie || "");
 }
 
-// Matches backend consts/const.py: IS_SPEED_MODE = DEPLOYMENT_VERSION == "speed"
-const IS_SPEED_MODE = (process.env.DEPLOYMENT_VERSION || "speed") === "speed";
-
-// Matches backend consts/notification.py SU_ROLES and services/mcp_management_service.py SUPER_ADMIN_ROLES
 const SUPER_ADMIN_ROLES = new Set(["SU", "SUPER_ADMIN"]);
 
 async function isSuperAdminRequest(req) {
-  // Speed mode: SPEED role has SU-level privileges (see backend is_speed_admin logic in user_service.py)
-  if (IS_SPEED_MODE) {
-    return true;
-  }
-
   const cookies = parseCookies(req);
-  const token = cookies[COOKIE_NAMES.ACCESS_TOKEN];
+  const token = getSessionCookie(cookies, COOKIE_NAMES.ACCESS_TOKEN);
   if (!token) {
     return false;
   }
@@ -279,7 +359,12 @@ async function isSuperAdminRequest(req) {
 
     const data = await response.json();
     const userRole = data?.data?.user?.user_role;
-    return SUPER_ADMIN_ROLES.has(userRole);
+    const roles = data?.data?.user?.roles ?? [userRole];
+    return (
+      Array.isArray(roles) &&
+      roles.length === 1 &&
+      SUPER_ADMIN_ROLES.has(roles[0])
+    );
   } catch (error) {
     console.error(
       "[isSuperAdminRequest] Error checking super admin:",
@@ -298,10 +383,21 @@ function updateLocalConfig(oldData, newData) {
   if (!oldData || !newData) {
     return oldData;
   }
-  return Object.keys(oldData).reduce((acc, key) => {
-    acc[key] = newData[key] ? newData[key] : oldData[key];
-    return acc;
-  }, {});
+  const result = { ...oldData };
+  for (const key of Object.keys(oldData)) {
+    if (key === "homeLogo" || key === "tabLogo") continue;
+    if (
+      (key === "productName" || key === "homeTitle" || key === "tabTitle") &&
+      typeof newData[key] === "string"
+    ) {
+      result[key] = newData[key].trim();
+    } else if (newData[key]) {
+      result[key] = newData[key];
+    }
+  }
+  const homeTitle = newData.homeTitle ?? newData.tabTitle;
+  if (typeof homeTitle === "string") result.homeTitle = homeTitle.trim();
+  return result;
 }
 
 // ============================================================================
@@ -310,6 +406,7 @@ function updateLocalConfig(oldData, newData) {
 const AUTH_INTERCEPT_ENDPOINTS = new Set([
   "/api/user/signin",
   "/api/user/signup",
+  "/api/user/password",
   "/api/user/refresh_token",
   "/api/user/logout",
   "/api/user/revoke",
@@ -337,39 +434,61 @@ function collectRequestBody(req) {
 /**
  * For the refresh_token endpoint, inject the refresh_token from cookie
  * into the request body so the backend can process it normally.
- * If no refresh_token cookie exists, return 401 immediately.
+ * Sessions without a refresh cookie do not support automatic renewal.
  */
 function prepareAuthRequestBody(pathname, body, cookies, res) {
   if (pathname === "/api/user/refresh_token") {
-    const refreshToken = cookies[COOKIE_NAMES.REFRESH_TOKEN];
+    const scope = sessionCookieScope(cookies);
+    const refreshToken =
+      !scope.startsWith("cas-")
+        ? getSessionCookie(cookies, COOKIE_NAMES.REFRESH_TOKEN)
+        : undefined;
     if (!refreshToken) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ detail: "No refresh token cookie found" }));
+      res.writeHead(204);
+      res.end();
       return null;
     }
-    try {
-      const parsed = body.length > 0 ? JSON.parse(body.toString()) : {};
-      parsed.refresh_token = refreshToken;
-      return Buffer.from(JSON.stringify(parsed));
-    } catch {
-      return body;
-    }
+    return Buffer.from(JSON.stringify({ refresh_token: refreshToken }));
   }
   return body;
+}
+
+function isSameOriginRefresh(req) {
+  const site = req.headers["sec-fetch-site"];
+  if (site && site !== "same-origin") return false;
+  try {
+    const origin = new URL(req.headers.origin);
+    const local = ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
+    return origin.host === req.headers.host &&
+      (origin.protocol === "https:" || (origin.protocol === "http:" && (local || !authCookieSecure)));
+  } catch {
+    return false;
+  }
 }
 
 function forwardAuthRequest(req, res, targetUrl) {
   const parsedTarget = new URL(targetUrl);
   const transport = parsedTarget.protocol === "https:" ? https : http;
   const cookies = parseCookies(req);
+  const scope = sessionCookieScope(cookies);
 
-  if (
-    req.parsedPathname === "/api/user/refresh_token" &&
-    !cookies[COOKIE_NAMES.REFRESH_TOKEN]
-  ) {
-    res.writeHead(204);
-    res.end();
-    return;
+  const isRefresh = req.parsedPathname === "/api/user/refresh_token";
+  if (isRefresh) {
+    res.setHeader("Cache-Control", "no-store");
+    if (!isSameOriginRefresh(req)) {
+      res.writeHead(403);
+      res.end();
+      return;
+    }
+  }
+
+  if (Object.prototype.hasOwnProperty.call(cookies, "nexent_can_refresh")) {
+    appendSetCookies(res, [
+      cookie.serialize("nexent_can_refresh", "", {
+        ...buildCookieOptions(false),
+        maxAge: 0,
+      }),
+    ]);
   }
 
   collectRequestBody(req)
@@ -387,14 +506,22 @@ function forwardAuthRequest(req, res, targetUrl) {
       }
 
       const forwardHeaders = { ...req.headers, host: parsedTarget.host };
+      if (forwardHeaders.cookie) {
+        forwardHeaders.cookie = withoutLegacyAccessCookie(forwardHeaders.cookie, cookies);
+      }
+      const accessToken = getSessionCookie(cookies, COOKIE_NAMES.ACCESS_TOKEN);
 
-      // Inject access_token from cookie as Authorization header for the backend
+      // Use only the browser's session credential for cookie-backed renewal.
+      if (isRefresh) {
+        delete forwardHeaders.authorization;
+        forwardHeaders["content-type"] = "application/json";
+      }
       if (
-        cookies[COOKIE_NAMES.ACCESS_TOKEN] &&
+        accessToken &&
         !forwardHeaders["authorization"]
       ) {
         forwardHeaders["authorization"] =
-          `Bearer ${cookies[COOKIE_NAMES.ACCESS_TOKEN]}`;
+          `Bearer ${accessToken}`;
       }
 
       if (
@@ -436,9 +563,11 @@ function forwardAuthRequest(req, res, targetUrl) {
 
               const isLogout = req.parsedPathname === "/api/user/logout";
               const isRevoke = req.parsedPathname === "/api/user/revoke";
+              const isPasswordChange =
+                req.parsedPathname === "/api/user/password";
 
               if (isLogout || isRevoke) {
-                clearAuthCookies(res);
+                clearAuthCookies(res, scope);
               } else if (
                 req.parsedPathname === "/api/user/oauth/callback" &&
                 data.data &&
@@ -454,14 +583,32 @@ function forwardAuthRequest(req, res, targetUrl) {
                 return;
               } else if (data.data && data.data.session) {
                 const session = data.data.session;
-                setAuthCookies(res, session);
-
                 const isOAuthCallback =
                   req.parsedPathname === "/api/user/oauth/callback";
                 const isCasCallback =
                   req.parsedPathname === "/api/user/cas/callback";
                 const isCasRenewCallback =
                   req.parsedPathname === "/api/user/cas/renew_callback";
+                if (isCasRenewCallback && scope) {
+                  const subject = sessionSubject(accessToken);
+                  if (
+                    !scope.startsWith("cas-") ||
+                    !subject ||
+                    subject !== sessionSubject(session.access_token)
+                  ) {
+                    res.writeHead(409);
+                    res.end();
+                    return;
+                  }
+                }
+                if (isRefresh || isCasRenewCallback || isPasswordChange) {
+                  // A renewal or password change may only write cookies for
+                  // the scope present on its request; the browser keeps its
+                  // session scope while the credentials are replaced.
+                  setAuthCookies(res, session, scope);
+                } else {
+                  startBrowserSession(res, session, scope, isCasCallback);
+                }
                 if (isOAuthCallback) {
                   res.writeHead(302, { Location: withBasePath("/") });
                   res.end();
@@ -529,6 +676,7 @@ window.parent && window.parent.postMessage({ type: "cas-renew-success" }, window
 
           // Copy response headers, but override content-length and set cookies
           const responseHeaders = { ...proxyRes.headers };
+          delete responseHeaders["transfer-encoding"];
           responseHeaders["content-length"] = String(finalBody.length);
           // Merge Set-Cookie: proxyRes cookies + our auth cookies
           const existingSetCookie = res.getHeader("Set-Cookie") || [];
@@ -577,13 +725,14 @@ window.parent && window.parent.postMessage({ type: "cas-renew-success" }, window
 // ============================================================================
 proxy.on("proxyReq", (proxyReq, req) => {
   const cookies = parseCookies(req);
-  if (
-    cookies[COOKIE_NAMES.ACCESS_TOKEN] &&
-    !proxyReq.getHeader("authorization")
-  ) {
+  if (req.headers.cookie) {
+    proxyReq.setHeader("Cookie", withoutLegacyAccessCookie(req.headers.cookie, cookies));
+  }
+  const accessToken = getSessionCookie(cookies, COOKIE_NAMES.ACCESS_TOKEN);
+  if (accessToken && !proxyReq.getHeader("authorization")) {
     proxyReq.setHeader(
       "Authorization",
-      `Bearer ${cookies[COOKIE_NAMES.ACCESS_TOKEN]}`
+      `Bearer ${accessToken}`
     );
   }
 });
@@ -630,6 +779,14 @@ app.prepare().then(() => {
     const { pathname } = parse(req.url);
     const internalPathname = withoutBasePath(pathname);
     if (internalPathname.startsWith("/api/voice/")) {
+      const cookies = parseCookies(req);
+      const accessToken = getSessionCookie(cookies, COOKIE_NAMES.ACCESS_TOKEN);
+      if (req.headers.cookie) {
+        req.headers.cookie = withoutLegacyAccessCookie(req.headers.cookie, cookies);
+      }
+      if (accessToken && !req.headers.authorization) {
+        req.headers.authorization = `Bearer ${accessToken}`;
+      }
       if (BASE_PATH) {
         req.url = req.url.slice(BASE_PATH.length) || "/";
       }
@@ -680,13 +837,23 @@ function handleProjectConfigAsset(pathname, req, res) {
 
   const persistedPath = path.join(PROJECT_CONFIG_DIR, asset.relativePath);
   const builtInPath = path.join(BUILT_IN_PUBLIC_DIR, asset.relativePath);
+  const fallbackPath = asset.fallbackRelativePath
+    ? path.join(PROJECT_CONFIG_DIR, asset.fallbackRelativePath)
+    : builtInPath;
   const selectedPath = fs.existsSync(persistedPath)
     ? persistedPath
-    : builtInPath;
+    : fs.existsSync(fallbackPath)
+      ? fallbackPath
+      : asset.fallbackRelativePath
+        ? path.join(BUILT_IN_PUBLIC_DIR, asset.fallbackRelativePath)
+        : builtInPath;
   if (!fs.existsSync(selectedPath)) return false;
 
   res.writeHead(200, {
-    "Content-Type": asset.contentType,
+    "Content-Type":
+      asset.fallbackRelativePath && selectedPath !== persistedPath
+        ? "image/png"
+        : asset.contentType,
     "Cache-Control": "no-store",
   });
   if (req.method === "HEAD") {
@@ -712,16 +879,22 @@ async function handleProjectConfigApi(pathname, req, res) {
   // 文件上传处理
   ensureDir(ICON_UPLOAD_DIR);
   const form = new multiparty.Form({ uploadDir: ICON_UPLOAD_DIR });
+  let uploadedFiles = {};
   try {
     const { fields, files } = await parseMultipartForm(form, req);
-    handleLogoUpload(files);
-    updateAndSaveLocaleConfig(fields);
+    uploadedFiles = files;
+    updateAndSaveLocaleConfig(fields, files);
     sendJsonResponse(res, 200, { message: "success update" });
   } catch (err) {
     console.error(err);
     const status = err.httpCode || 400;
     res.writeHead(status, { "Content-Type": "text/plain" });
     res.end("Request failed");
+  } finally {
+    // Remove only multipart temporary files that were not moved into place.
+    for (const file of Object.values(uploadedFiles).flat()) {
+      if (file.path && fs.existsSync(file.path)) fs.unlinkSync(file.path);
+    }
   }
 
   return true;
@@ -760,6 +933,8 @@ function handleNorthboundProxy(pathname, req, res) {
 function handleAllApiProxy(pathname, req, res) {
   if (!pathname.startsWith("/api/")) return false;
 
+
+
   // 1. 认证接口单独处理
   if (AUTH_INTERCEPT_ENDPOINTS.has(pathname)) {
     forwardAuthRequest(req, res, HTTP_BACKEND);
@@ -767,13 +942,11 @@ function handleAllApiProxy(pathname, req, res) {
   }
 
   // 2. 判断是否为 runtime 运行时接口
+  const isConversationRun = /^\/api\/agent\/run\/?$/.test(pathname);
   const runtimePathPrefixes = [
-    "/api/agent/run",
     "/api/agent/nl2agent/run",
     "/api/agent/human-interactions",
     "/api/skills/nl2skill/run",
-    "/api/agent/stop",
-    "/api/agent/automations",
     "/api/conversation/",
     "/api/share/",
     "/api/file/preprocess",
@@ -788,18 +961,18 @@ function handleAllApiProxy(pathname, req, res) {
   // 分发代理目标
   if (isRuntime) {
     const runtimeProxyTimeout =
-      pathname.startsWith("/api/agent/run") ||
       pathname.startsWith("/api/agent/nl2agent/run") ||
       pathname.startsWith("/api/skills/nl2skill/run")
         ? SSE_PROXY_TIMEOUT_MS
         : PROXY_TIMEOUT_MS;
     proxy.web(req, res, getRuntimeProxyConfig(runtimeProxyTimeout));
   } else {
+    const timeout = isConversationRun ? SSE_PROXY_TIMEOUT_MS : PROXY_TIMEOUT_MS;
     proxy.web(req, res, {
       target: HTTP_BACKEND,
       changeOrigin: true,
-      proxyTimeout: PROXY_TIMEOUT_MS,
-      timeout: PROXY_TIMEOUT_MS,
+      proxyTimeout: timeout,
+      timeout,
     });
   }
 
@@ -828,25 +1001,98 @@ function parseMultipartForm(form, req) {
 }
 
 /**
- * 处理Logo重命名上传
+ * Persist homepage branding and accept the previous upload field as an alias.
  */
-function handleLogoUpload(files) {
+function handleLogoUpload(files, fields = {}) {
+  const homeFile = files.homeLogo?.[0] ?? files.tabLogo?.[0];
+  let homeImage;
+  let homeFilename;
+  if (homeFile) {
+    if (fs.statSync(homeFile.path).size > 200 * 1024) {
+      throw Object.assign(new Error("Homepage logo exceeds 200KB"), {
+        httpCode: 400,
+      });
+    }
+    homeImage = fs.readFileSync(homeFile.path);
+    const isPng = homeImage
+      .subarray(0, 8)
+      .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]));
+    const isJpeg = homeImage
+      .subarray(0, 3)
+      .equals(Buffer.from([255, 216, 255]));
+    if (!isPng && !isJpeg) {
+      throw Object.assign(new Error("Homepage logo must be PNG or JPEG"), {
+        httpCode: 400,
+      });
+    }
+    homeFilename = isPng ? "home-logo.png" : "home-logo.jpg";
+  }
   if (files.logo) renameFile(files.logo[0].path, "modelengine-logo2.png");
   if (files.logo2) renameFile(files.logo2[0].path, "modelengine-logo.png");
+  if (homeFile) {
+    renameFile(homeFile.path, homeFilename);
+    return `${homeFilename}?v=${createHash("sha256").update(homeImage).digest("hex").slice(0, 12)}`;
+  }
+  if (
+    fields.removeHomeLogo?.[0] === "true" ||
+    fields.removeTabLogo?.[0] === "true"
+  ) {
+    for (const name of ["home-logo.png", "home-logo.jpg"]) {
+      const filename = path.join(ICON_UPLOAD_DIR, name);
+      if (fs.existsSync(filename)) fs.unlinkSync(filename);
+    }
+    return "";
+  }
+  return undefined;
 }
 
 /**
- * 读取、更新、保存多语言配置
+ * Preserve legacy keys while storing localized homepage titles and a shared logo.
  */
-function updateAndSaveLocaleConfig(fields) {
+function updateAndSaveLocaleConfig(fields, files = {}) {
   const configZh = readLocaleConfig("zh");
   const configEn = readLocaleConfig("en");
 
   const fieldsZh = JSON.parse(fields.configZh[0]);
   const fieldsEn = JSON.parse(fields.configEn[0]);
+  if (
+    !fieldsZh ||
+    typeof fieldsZh !== "object" ||
+    Array.isArray(fieldsZh) ||
+    !fieldsEn ||
+    typeof fieldsEn !== "object" ||
+    Array.isArray(fieldsEn)
+  ) {
+    throw new Error("Locale configuration must be an object");
+  }
+  for (const [values, nameLimit, titleLimit] of [
+    [fieldsZh, 20, 50],
+    [fieldsEn, 50, 100],
+  ]) {
+    for (const [key, limit] of [
+      ["productName", nameLimit],
+      ["homeTitle", titleLimit],
+      ["tabTitle", titleLimit],
+    ]) {
+      const value = values[key];
+      if (
+        value !== undefined &&
+        (typeof value !== "string" || value.trim().length > limit)
+      ) {
+        throw Object.assign(new Error("Invalid branding title"), {
+          httpCode: 400,
+        });
+      }
+    }
+  }
+  const homeLogo = handleLogoUpload(files, fields);
 
   const newConfigZh = updateLocalConfig(configZh, fieldsZh);
   const newConfigEn = updateLocalConfig(configEn, fieldsEn);
+  if (homeLogo !== undefined) {
+    newConfigZh.homeLogo = homeLogo;
+    newConfigEn.homeLogo = homeLogo;
+  }
 
   saveLocaleConfig(JSON.stringify(newConfigZh, null, 2), "zh");
   saveLocaleConfig(JSON.stringify(newConfigEn, null, 2), "en");

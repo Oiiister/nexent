@@ -3,7 +3,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { useAgentEditorDraft } from "@/hooks/agent/useAgentEditorDraft";
+import { AgentDeletedError, useAgentEditorDraft } from "@/hooks/agent/useAgentEditorDraft";
 import {
   searchAgentInfo,
   updateAgentInfo,
@@ -269,4 +269,54 @@ describe("Agent editor entry draft synchronization", () => {
     expect(result.current.isLoading).toBe(false);
     expect(searchAgentInfo).not.toHaveBeenCalled();
   });
+
+  it("raises a distinguishable deleted-agent error on HTTP 404", async () => {
+    vi.mocked(searchAgentInfo).mockResolvedValue({
+      success: false,
+      data: null,
+      message: "agentConfig.agents.detailsFetchFailed",
+      status: 404,
+    } as never);
+
+    const { result } = renderHook(() => useAgentEditorDraft(42));
+
+    await waitFor(() => expect(result.current.error).toBeInstanceOf(AgentDeletedError));
+    expect((result.current.error as AgentDeletedError).code).toBe("AGENT_DELETED");
+    expect(useAgentStore.getState().currentAgentId).toBeNull();
+  });
+
+  it.each([500, undefined])(
+    "keeps a generic load error for non-404 status %s",
+    async (status) => {
+      vi.mocked(searchAgentInfo).mockResolvedValue({
+        success: false,
+        data: null,
+        message: "agentConfig.agents.detailsFetchFailed",
+        ...(status === undefined ? {} : { status }),
+      } as never);
+
+      const { result } = renderHook(() => useAgentEditorDraft(42));
+
+      await waitFor(() => expect(result.current.error).toBeInstanceOf(Error));
+      expect(result.current.error).not.toBeInstanceOf(AgentDeletedError);
+      expect(result.current.error?.message).toBe(
+        "agentConfig.agents.detailsFetchFailed"
+      );
+    }
+  );
+});
+
+
+it("keeps prompt visibility as server metadata through initialization, readback and reset", () => {
+  const hidden = { ...draft(), prompt: undefined, permission: "READ_ONLY", prompts_hidden: true } as Agent;
+  useAgentStore.getState().initialize(hidden);
+  expect(useAgentStore.getState().promptsHidden).toBe(true);
+  expect(useAgentStore.getState().editedAgent).not.toHaveProperty("prompts_hidden");
+  expect(useAgentStore.getState().replaceServerSnapshot(42, draft())).toBe(true);
+  expect(useAgentStore.getState().promptsHidden).toBe(false);
+  expect(useAgentStore.getState().replaceServerSnapshot(42, hidden)).toBe(true);
+  expect(useAgentStore.getState().promptsHidden).toBe(true);
+  useAgentStore.getState().reset();
+  expect(useAgentStore.getState().promptsHidden).toBe(false);
+  expect(updateAgentInfo).not.toHaveBeenCalled();
 });
