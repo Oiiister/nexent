@@ -129,3 +129,7 @@ _merge_commit_msg*.txt
 _release_commit_msg*.txt
 release-notes-*.md
 deploy/docker/compose/docker-compose-es-volume.yml
+
+# Local generated artifacts and downloaded skill packages
+/artifacts/
+/official-skills-zip/
