@@ -12,6 +12,7 @@ import type {
 import { message } from "antd";
 import i18n from "i18next";
 import { storageService } from "@/services/storageService";
+import knowledgeBaseService from "@/services/knowledgeBaseService";
 import log from "@/lib/logger";
 import { getAttachmentType } from "../utils/attachment-type";
 import {
@@ -49,10 +50,25 @@ interface UploadedFileMeta {
 export type ExistingUploadMeta = UploadedFileMeta;
 
 const EXISTING_UPLOAD_MARKER = "__nexentExistingUpload";
+const KB_INGEST_MARKER = "__nexentKbIngestTarget";
 
 type FileWithUploadMarker = File & {
   [EXISTING_UPLOAD_MARKER]?: ExistingUploadMeta;
+  [KB_INGEST_MARKER]?: string;
 };
+
+/** Marks a pending attachment for KB ingestion after its bytes are uploaded. */
+export const markFileForKnowledgeBaseIngest = (
+  file: File,
+  indexName: string
+): File => {
+  (file as FileWithUploadMarker)[KB_INGEST_MARKER] = indexName;
+  return file;
+};
+
+const readKnowledgeBaseIngestTarget = (
+  file: File | undefined
+): string | undefined => (file as FileWithUploadMarker | undefined)?.[KB_INGEST_MARKER];
 
 /** Stashes known storage metadata on a file so `send()` can skip the upload. */
 export const markFileWithExistingUpload = (
@@ -138,7 +154,23 @@ export const compositeAttachmentAdapter: AttachmentAdapter = {
         "[AttachmentAdapter] Reusing stored object for attachment:",
         existingMeta.object_name
       );
-      return buildCompleteAttachment(attachment, existingMeta);
+      const complete = buildCompleteAttachment(attachment, existingMeta);
+      const ingestTarget = readKnowledgeBaseIngestTarget(attachment.file);
+      if (ingestTarget) {
+        void knowledgeBaseService
+          .ingestExistingAttachments(ingestTarget, [
+            {
+              object_name: existingMeta.object_name,
+              filename: attachment.name,
+              file_size: existingMeta.size,
+            },
+          ])
+          .catch((error) => {
+            log.error("[AttachmentIngest] Failed to ingest attachment:", error);
+            message.error(i18n.t("chat.composer.ingestFailed"));
+          });
+      }
+      return complete;
     }
 
     const file = attachment.file;
@@ -172,7 +204,23 @@ export const compositeAttachmentAdapter: AttachmentAdapter = {
         size: item.file_size ?? file.size,
       };
 
-      return buildCompleteAttachment(attachment, meta);
+      const complete = buildCompleteAttachment(attachment, meta);
+      const ingestTarget = readKnowledgeBaseIngestTarget(file);
+      if (ingestTarget) {
+        void knowledgeBaseService
+          .ingestExistingAttachments(ingestTarget, [
+            {
+              object_name: item.object_name,
+              filename: file.name,
+              file_size: item.file_size ?? file.size,
+            },
+          ])
+          .catch((error) => {
+            log.error("[AttachmentIngest] Failed to ingest attachment:", error);
+            message.error(i18n.t("chat.composer.ingestFailed"));
+          });
+      }
+      return complete;
     } catch (error) {
       log.error("[AttachmentAdapter] Upload error:", error);
       // Surface the error to the assistant-ui runtime so the user sees it.

@@ -151,6 +151,8 @@ class TaskRequest(BaseModel):
     source: str
     source_type: str
     chunking_strategy: Optional[str] = None
+    parse_strategy: Optional[str] = None
+    mineru_chunk_mode: Optional[str] = None
     index_name: Optional[str] = None
     original_filename: Optional[str] = None
     embedding_model_id: Optional[int] = None
@@ -223,6 +225,8 @@ class HybridSearchRequest(BaseModel):
 # Request models
 class ProcessParams(BaseModel):
     chunking_strategy: Optional[str] = "basic"
+    parse_strategy: Optional[str] = "nexent_native"
+    mineru_chunk_mode: Optional[str] = "section"
     source_type: str
     index_name: str
     authorization: Optional[str] = None

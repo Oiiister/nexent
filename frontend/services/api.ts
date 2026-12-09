@@ -457,6 +457,7 @@ export const API_ENDPOINTS = {
     // File upload service
     upload: `${API_BASE_URL}/file/upload`,
     process: `${API_BASE_URL}/file/process`,
+    ingestExisting: `${API_BASE_URL}/file/ingest-existing`,
     // Error info service
     getErrorInfo: (indexName: string, pathOrUrl: string, fileId?: string) => {
       const query = new URLSearchParams({ path_or_url: pathOrUrl });

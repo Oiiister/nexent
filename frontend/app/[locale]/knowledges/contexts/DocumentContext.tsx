@@ -154,7 +154,9 @@ export const DocumentContext = createContext<{
   ) => Promise<void>;
   uploadDocuments: (
     kbId: string,
-    files: File[]
+    files: File[],
+    parseStrategy?: string,
+    mineruChunkMode?: string
   ) => Promise<{ quota_status?: QuotaStatusResponse } | undefined>;
   deleteDocument: (
     kbId: string,
@@ -281,13 +283,21 @@ export const DocumentProvider: React.FC<DocumentProviderProps> = ({
 
   // Upload documents to a knowledge base
   const uploadDocuments = useCallback(
-    async (kbId: string, files: File[]) => {
+    async (
+      kbId: string,
+      files: File[],
+      parseStrategy = "nexent_native",
+      mineruChunkMode = "section"
+    ) => {
       dispatch({ type: DOCUMENT_ACTION_TYPES.SET_UPLOADING, payload: true });
 
       try {
         const uploadResult = await knowledgeBaseService.uploadDocuments(
           kbId,
-          files
+          files,
+          undefined,
+          parseStrategy,
+          mineruChunkMode
         );
 
         // Set loading state before fetching latest documents

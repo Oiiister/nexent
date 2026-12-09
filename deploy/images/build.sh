@@ -31,6 +31,7 @@ DRY_RUN=false
 INTERACTIVE=false
 ARGS_COUNT=$#
 REQUESTED_IMAGES=()
+SELECTED_IMAGES=()
 
 if [ "$ARGS_COUNT" -eq 0 ] && [ -t 0 ]; then
   INTERACTIVE=true
@@ -158,7 +159,7 @@ prompt_choice() {
 add_image_if_missing() {
   local image="$1"
   local existing
-  for existing in "${SELECTED_IMAGES[@]}"; do
+  for existing in ${SELECTED_IMAGES[@]+"${SELECTED_IMAGES[@]}"}; do
     [ "$existing" = "$image" ] && return 0
   done
   SELECTED_IMAGES+=("$image")
@@ -523,30 +524,30 @@ build_one() {
 
 build_selected_image() {
   case "$1" in
-    gateway) build_one nexent-gateway "$DOCKERFILE_DIR/gateway/Dockerfile" "${PY_MIRROR_ARGS[@]}" ;;
-    management) build_one nexent-management "$DOCKERFILE_DIR/main/Dockerfile" --target management "${PY_MIRROR_ARGS[@]}" ;;
-    runtime) build_one nexent-runtime "$DOCKERFILE_DIR/main/Dockerfile" --target runtime "${PY_MIRROR_ARGS[@]}" ;;
-    ops) build_one "nexent-$1" "$DOCKERFILE_DIR/$1/Dockerfile" "${PY_MIRROR_ARGS[@]}" ;;
+    gateway) build_one nexent-gateway "$DOCKERFILE_DIR/gateway/Dockerfile" ${PY_MIRROR_ARGS[@]+"${PY_MIRROR_ARGS[@]}"} ;;
+    management) build_one nexent-management "$DOCKERFILE_DIR/main/Dockerfile" --target management ${PY_MIRROR_ARGS[@]+"${PY_MIRROR_ARGS[@]}"} ;;
+    runtime) build_one nexent-runtime "$DOCKERFILE_DIR/main/Dockerfile" --target runtime ${PY_MIRROR_ARGS[@]+"${PY_MIRROR_ARGS[@]}"} ;;
+    ops) build_one "nexent-$1" "$DOCKERFILE_DIR/$1/Dockerfile" ${PY_MIRROR_ARGS[@]+"${PY_MIRROR_ARGS[@]}"} ;;
     web) build_one nexent-web "$DOCKERFILE_DIR/web/Dockerfile" \
       --build-arg MAX_KNOWLEDGE_FILE_SIZE_MB="${MAX_KNOWLEDGE_FILE_SIZE_MB:-100}" \
-      "${WEB_MIRROR_ARGS[@]}" ;;
-    docs) build_one nexent-docs "$DOCKERFILE_DIR/docs/Dockerfile" "${WEB_MIRROR_ARGS[@]}" ;;
+      ${WEB_MIRROR_ARGS[@]+"${WEB_MIRROR_ARGS[@]}"} ;;
+    docs) build_one nexent-docs "$DOCKERFILE_DIR/docs/Dockerfile" ${WEB_MIRROR_ARGS[@]+"${WEB_MIRROR_ARGS[@]}"} ;;
     data-process)
       local image_name="nexent-data-process"
       [ "$DEPENDENCY_VARIANT" = "gpu" ] && image_name="${image_name}-gpu"
       prepare_model_assets
       build_one "$image_name" "$DOCKERFILE_DIR/data-process/Dockerfile" \
         --build-arg DATA_PROCESS_DEPENDENCY_VARIANT="$DEPENDENCY_VARIANT" \
-        "${PY_MIRROR_ARGS[@]}"
+        ${PY_MIRROR_ARGS[@]+"${PY_MIRROR_ARGS[@]}"}
       ;;
-    mcp) build_one nexent-mcp "$DOCKERFILE_DIR/mcp/Dockerfile" "${PY_MIRROR_ARGS[@]}" ;;
+    mcp) build_one nexent-mcp "$DOCKERFILE_DIR/mcp/Dockerfile" ${PY_MIRROR_ARGS[@]+"${PY_MIRROR_ARGS[@]}"} ;;
     terminal)
       local image_name="nexent-ubuntu-terminal"
       [ "$TERMINAL_VARIANT" = "conda" ] && image_name="nexent-ubuntu-terminal-conda"
       build_one "$image_name" "$DOCKERFILE_DIR/terminal/Dockerfile" --build-arg TERMINAL_VARIANT="$TERMINAL_VARIANT"
       ;;
-    sandbox) build_one nexent-sandbox "$DOCKERFILE_DIR/sandbox/Dockerfile" "${PY_MIRROR_ARGS[@]}" ;;
-    sandbox-full) build_one nexent-sandbox-full "$DOCKERFILE_DIR/sandbox-full/Dockerfile" "${PY_MIRROR_ARGS[@]}" "${NPM_MIRROR_ARGS[@]}" ;;
+    sandbox) build_one nexent-sandbox "$DOCKERFILE_DIR/sandbox/Dockerfile" ${PY_MIRROR_ARGS[@]+"${PY_MIRROR_ARGS[@]}"} ;;
+    sandbox-full) build_one nexent-sandbox-full "$DOCKERFILE_DIR/sandbox-full/Dockerfile" ${PY_MIRROR_ARGS[@]+"${PY_MIRROR_ARGS[@]}"} ${NPM_MIRROR_ARGS[@]+"${NPM_MIRROR_ARGS[@]}"} ;;
     *)
       if [ "$DEPLOYMENT_LANGUAGE" = "zh" ]; then
         echo "不支持的镜像：$1" >&2

@@ -36,7 +36,7 @@ class DataProcessCore:
                                 ".docx", ".xls", ".xlsx", ".ppt", ".pptx"}
 
     # Supported processors
-    PROCESSORS = {"Unstructured", "OpenPyxl", "UniversalImageExtractor"}
+    PROCESSORS = {"Unstructured", "OpenPyxl", "UniversalImageExtractor", "Mineru"}
 
     # Supported split extensions (exclude ppt/pptx/html)
     SPLIT_EXTENSIONS = {
@@ -63,6 +63,7 @@ class DataProcessCore:
             "Unstructured": None,
             "OpenPyxl": None,
             "UniversalImageExtractor": None,
+            "Mineru": None,
             "FileSplitter": None,
         }
         self.model_registry = ModelRegistry(model_paths)
@@ -81,6 +82,10 @@ class DataProcessCore:
             from .extract_image import UniversalImageExtractor
 
             return UniversalImageExtractor()
+        if name == "Mineru":
+            from .mineru_processor import MineruProcessor
+
+            return MineruProcessor()
         if name == "FileSplitter":
             from .file_splitter import FileSplitter
 
@@ -287,6 +292,9 @@ class DataProcessCore:
         """Selects a processor based on the file extension."""
         _, file_extension = os.path.splitext(filename)
         file_extension = file_extension.lower()
+
+        if str((params or {}).get("parse_strategy") or "").lower() == "mineru":
+            return "Mineru", None
 
         extract_image = None
         model_type = params.get("model_type")

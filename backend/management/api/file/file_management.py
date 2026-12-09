@@ -32,7 +32,10 @@ from management.services.file.service import (
 )
 from management.services.monitor.audit import AUDIT_DETAIL_LIST_LIMIT, record_security_event
 from management.services.permission.identity.session import get_current_user_id
-from management.services.knowledge_base.ingestion import trigger_data_process
+from management.services.knowledge_base.ingestion import (
+    ingest_existing_objects,
+    trigger_data_process,
+)
 from contracts.errors.ingestion import classify_ingestion_exception
 
 
@@ -153,6 +156,47 @@ async def upload_files(
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR, detail="File upload error.")
 
 
+@file_management_config_router.post("/ingest-existing")
+async def ingest_existing_files(
+    files: Annotated[
+        List[dict],
+        Body(..., description="Already-uploaded attachment objects to ingest"),
+    ],
+    index_name: Annotated[str, Body(...)],
+    chunking_strategy: Annotated[Optional[str], Body(...)] = "basic",
+    authorization: Annotated[Optional[str], Header()] = None,
+):
+    """Ingest existing MinIO attachments into a knowledge base.
+
+    This keeps chat uploads on the native KB lifecycle path without uploading
+    the same bytes twice.
+    """
+    user_id, tenant_id = get_current_user_id(authorization)
+    require_knowledge_base_edit_permission(index_name, user_id, tenant_id)
+    process_params = ProcessParams(
+        chunking_strategy=chunking_strategy,
+        source_type="minio",
+        index_name=index_name,
+        authorization=authorization,
+    )
+    try:
+        result = await ingest_existing_objects(
+            files,
+            process_params,
+            tenant_id=tenant_id,
+            user_id=user_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST, detail=str(exc)) from exc
+    return JSONResponse(
+        status_code=HTTPStatus.CREATED,
+        content={
+            "message": "Existing attachments submitted to knowledge base ingestion",
+            **result,
+        },
+    )
+
+
 @file_management_config_router.post("/process")
 async def process_files(
     files: Annotated[
@@ -161,6 +205,8 @@ async def process_files(
     index_name: Annotated[str, Body(...)],
     destination: Annotated[str, Body(...)],
     chunking_strategy: Annotated[Optional[str], Body(...)] = "basic",
+    parse_strategy: Annotated[Optional[str], Body(...)] = "nexent_native",
+    mineru_chunk_mode: Annotated[Optional[str], Body(...)] = "section",
     authorization: Annotated[Optional[str], Header()] = None,
 ):
     """
@@ -175,6 +221,8 @@ async def process_files(
 
     process_params = ProcessParams(
         chunking_strategy=chunking_strategy,
+        parse_strategy=parse_strategy,
+        mineru_chunk_mode=mineru_chunk_mode,
         source_type=destination,
         index_name=index_name,
         authorization=authorization,

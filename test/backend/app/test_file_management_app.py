@@ -187,7 +187,11 @@ setattr(utils_pkg, "auth_utils", auth_utils_stub)
 fmu_stub = types.ModuleType("management.services.knowledge_base.ingestion")
 async def _stub_trigger_data_process(files: List[dict], params: Any, *, tenant_id: str):
     return [{"task_id": 1}]
+async def _stub_ingest_existing_objects(files, params, *, tenant_id, user_id):
+    return {"files": files, "file_ids": ["fid-new"], "process_tasks": {"task_id": 1}}
+
 fmu_stub.trigger_data_process = _stub_trigger_data_process
+fmu_stub.ingest_existing_objects = _stub_ingest_existing_objects
 sys.modules["management.services.knowledge_base.ingestion"] = fmu_stub
 setattr(utils_pkg, "file_management_utils", fmu_stub)
 
@@ -2543,3 +2547,37 @@ class TestFileAuditEntries:
         assert '"files_count":1' in messages[0]
         assert '"filenames":["note.txt"]' in messages[0]
         assert "secret attachment body" not in messages[0]
+
+
+@pytest.mark.asyncio
+async def test_ingest_existing_attachments(monkeypatch):
+    async def fake_ingest(files, params, *, tenant_id, user_id):
+        assert tenant_id == "tenant1"
+        assert user_id == "user1"
+        assert params.index_name == "kb1"
+        assert files[0]["object_name"] == "attachments/user1/a.pdf"
+        return {
+            "files": [{"file_id": "fid-1", "path_or_url": files[0]["object_name"]}],
+            "file_ids": ["fid-1"],
+            "process_tasks": {"task_id": 9},
+        }
+
+    monkeypatch.setattr(
+        file_management_app, "ingest_existing_objects", fake_ingest
+    )
+    response = await file_management_app.ingest_existing_files(
+        files=[
+            {
+                "object_name": "attachments/user1/a.pdf",
+                "filename": "a.pdf",
+                "file_size": 12,
+            }
+        ],
+        index_name="kb1",
+        chunking_strategy="basic",
+        authorization="Bearer x",
+    )
+    assert response.status_code == 201
+    body = response.body.decode()
+    assert '"file_ids":["fid-1"]' in body
+    assert '"task_id":9' in body

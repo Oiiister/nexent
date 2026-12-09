@@ -1073,6 +1073,19 @@ class KnowledgeBaseManagementService(KnowledgeBaseFileService):
                         logger.error(f"Failed to fetch file from {image_url}: {e}")
                         raise
 
+                for key in (
+                    "page_no",
+                    "block_index",
+                    "parse_id",
+                    "document_id",
+                    "section_path",
+                    "parser",
+                    "bbox",
+                    "chunk_index",
+                ):
+                    if key in metadata and metadata[key] is not None:
+                        document[key] = metadata[key]
+
                 documents.append(document)
 
             total_submitted = len(documents)

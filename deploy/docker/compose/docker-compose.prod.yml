@@ -295,13 +295,16 @@ services:
     volumes:
       - ${NEXENT_USER_DIR:-$HOME/nexent}:/mnt/nexent
       - ${ROOT_DIR}/logs:/mnt/nexent-data/logs
+    working_dir: /mnt/nexent
     environment:
       TZ: "${TZ:-Asia/Shanghai}"
       <<: [*proxy-vars, *es-vars, *minio-vars]
       NEXENT_SQL_STARTUP_MODE: "off"
       DOCKER_ENVIRONMENT: "true"
       DISABLE_CELERY_FLOWER: ${DISABLE_CELERY_FLOWER:-false}
-      PYTHONPATH: "/opt:/opt/backend"
+      PYTHONPATH: "/mnt/nexent:/mnt/nexent/sdk:/mnt/nexent/backend:/opt:/opt/backend"
+      SAFETRACE_DOCUMENT_API_URL: "${SAFETRACE_DOCUMENT_API_URL:-http://safetrace-document-api:8090}"
+      MINERU_PARSE_TIMEOUT_SECONDS: "${MINERU_PARSE_TIMEOUT_SECONDS:-1800}"
       skip_proxy: "true"
     env_file:
       - ../../env/.env

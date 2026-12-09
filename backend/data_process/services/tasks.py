@@ -592,6 +592,8 @@ class DataProcessService:
             source = config_value(source_config, 'source')
             source_type = config_value(source_config, 'source_type')
             chunking_strategy = config_value(source_config, 'chunking_strategy')
+            parse_strategy = config_value(source_config, 'parse_strategy')
+            mineru_chunk_mode = config_value(source_config, 'mineru_chunk_mode')
             index_name = config_value(source_config, 'index_name')
             original_filename = config_value(source_config, 'original_filename')
             embedding_model_id = config_value(source_config, 'embedding_model_id')
@@ -627,6 +629,8 @@ class DataProcessService:
                 source=source,
                 source_type=source_type,
                 chunking_strategy=chunking_strategy,
+                parse_strategy=parse_strategy,
+                mineru_chunk_mode=mineru_chunk_mode,
                 index_name=index_name,
                 original_filename=original_filename,
                 authorization=authorization,

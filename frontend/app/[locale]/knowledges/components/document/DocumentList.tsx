@@ -164,6 +164,10 @@ interface DocumentListProps {
   permission?: string; // User's permission for this knowledge base (READ_ONLY, EDIT, etc.)
   preserveSourceFile?: boolean;
   onPreserveSourceFileChange?: (value: boolean) => void;
+  parseStrategy?: string;
+  onParseStrategyChange?: (value: string) => void;
+  mineruChunkMode?: string;
+  onMineruChunkModeChange?: (value: string) => void;
 
   // Auto-summary frequency
   summaryFrequency?: string | null;
@@ -222,6 +226,10 @@ const DocumentListContainer = forwardRef<DocumentListRef, DocumentListProps>(
       onMultimodalChange,
       permission,
       preserveSourceFile = true,
+    parseStrategy = "nexent_native",
+    onParseStrategyChange,
+    mineruChunkMode = "section",
+    onMineruChunkModeChange,
       onPreserveSourceFileChange,
       quotaLimitBytes = null,
       onQuotaLimitBytesChange,
@@ -1510,6 +1518,64 @@ const DocumentListContainer = forwardRef<DocumentListRef, DocumentListProps>(
                         </div>
                       )}
 
+                      {onParseStrategyChange && (
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-gray-900">
+                            {t("knowledgeBase.create.field.parseStrategy")}
+                          </label>
+                          <Select
+                            value={parseStrategy}
+                            onChange={onParseStrategyChange}
+                            className="w-full"
+                            size="middle"
+                            allowClear={false}
+                            options={[
+                              {
+                                value: "nexent_native",
+                                label: t(
+                                  "knowledgeBase.create.parseStrategy.nexent"
+                                ),
+                              },
+                              {
+                                value: "mineru",
+                                label: t(
+                                  "knowledgeBase.create.parseStrategy.mineru"
+                                ),
+                              },
+                            ]}
+                          />
+                        </div>
+                      )}
+
+                      {onMineruChunkModeChange && parseStrategy === "mineru" && (
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-gray-900">
+                            {t("knowledgeBase.create.field.mineruChunkMode")}
+                          </label>
+                          <Select
+                            value={mineruChunkMode}
+                            onChange={onMineruChunkModeChange}
+                            className="w-full"
+                            size="middle"
+                            allowClear={false}
+                            options={[
+                              {
+                                value: "section",
+                                label: t(
+                                  "knowledgeBase.create.mineruChunkMode.section"
+                                ),
+                              },
+                              {
+                                value: "block",
+                                label: t(
+                                  "knowledgeBase.create.mineruChunkMode.block"
+                                ),
+                              },
+                            ]}
+                          />
+                        </div>
+                      )}
+
                       {onQuotaLimitBytesChange && (
                         <div>
                           <label className="mb-2 block text-sm font-medium text-gray-900">
@@ -1793,6 +1859,58 @@ const DocumentListContainer = forwardRef<DocumentListRef, DocumentListProps>(
         {/* Upload area */}
         {!showDetail && !showChunk && !isCreatingMode && (
           <div className="shrink-0 px-6 pb-5 pt-2">
+            {onParseStrategyChange && (
+              <div className="mb-2 flex flex-wrap items-center justify-end gap-2">
+                <span className="text-xs font-medium text-gray-700">
+                  {t("knowledgeBase.create.field.parseStrategy")}
+                </span>
+                <Select
+                  value={parseStrategy}
+                  onChange={onParseStrategyChange}
+                  size="small"
+                  className="w-44"
+                  allowClear={false}
+                  options={[
+                    {
+                      value: "nexent_native",
+                      label: t("knowledgeBase.create.parseStrategy.nexent"),
+                    },
+                    {
+                      value: "mineru",
+                      label: t("knowledgeBase.create.parseStrategy.mineru"),
+                    },
+                  ]}
+                />
+                {onMineruChunkModeChange && parseStrategy === "mineru" && (
+                  <>
+                    <span className="text-xs font-medium text-gray-700">
+                      {t("knowledgeBase.create.field.mineruChunkMode")}
+                    </span>
+                    <Select
+                      value={mineruChunkMode}
+                      onChange={onMineruChunkModeChange}
+                      size="small"
+                      className="w-32"
+                      allowClear={false}
+                      options={[
+                        {
+                          value: "section",
+                          label: t(
+                            "knowledgeBase.create.mineruChunkMode.section"
+                          ),
+                        },
+                        {
+                          value: "block",
+                          label: t(
+                            "knowledgeBase.create.mineruChunkMode.block"
+                          ),
+                        },
+                      ]}
+                    />
+                  </>
+                )}
+              </div>
+            )}
             {isDataMate ? (
               <div className="flex min-h-[150px] items-center justify-center rounded-xl border border-dashed border-gray-200 bg-gray-50/60 px-6 text-center">
                 <span className="text-sm font-medium leading-[1.7] text-gray-500">

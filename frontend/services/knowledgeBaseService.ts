@@ -1321,7 +1321,9 @@ class KnowledgeBaseService {
   async uploadDocuments(
     kbId: string,
     files: File[],
-    chunkingStrategy?: string
+    chunkingStrategy?: string,
+    parseStrategy: string = "nexent_native",
+    mineruChunkMode: string = "section"
   ): Promise<{ quota_status?: QuotaStatusResponse }> {
     try {
       if (
@@ -1352,6 +1354,8 @@ class KnowledgeBaseService {
       if (chunkingStrategy) {
         formData.append("chunking_strategy", chunkingStrategy);
       }
+      formData.append("parse_strategy", parseStrategy);
+      formData.append("mineru_chunk_mode", mineruChunkMode);
 
       // 1. Upload files
       const uploadResponse = await fetch(API_ENDPOINTS.knowledgeBase.upload, {
@@ -1410,6 +1414,8 @@ class KnowledgeBaseService {
           index_name: kbId,
           files: filesToProcess,
           chunking_strategy: chunkingStrategy,
+          parse_strategy: parseStrategy,
+          mineru_chunk_mode: mineruChunkMode,
           destination: "minio",
         }),
       });
@@ -1443,6 +1449,39 @@ class KnowledgeBaseService {
       throw new Error("Unknown response status during processing");
     } catch (error) {
       throw error;
+    }
+  }
+
+  // Ingest chat attachments that already live in MinIO into a knowledge base.
+  async ingestExistingAttachments(
+    kbId: string,
+    files: Array<{
+      object_name: string;
+      filename: string;
+      file_size?: number;
+    }>,
+    chunkingStrategy?: string
+  ): Promise<void> {
+    if (!files.length) return;
+    const response = await fetch(API_ENDPOINTS.knowledgeBase.ingestExisting, {
+      method: "POST",
+      headers: {
+        ...getAuthHeaders(),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        index_name: kbId,
+        files,
+        chunking_strategy: chunkingStrategy,
+      }),
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => null);
+      throw new Error(
+        payload?.detail ||
+          payload?.message ||
+          `Failed to ingest attachments into knowledge base: ${response.status}`
+      );
     }
   }
 

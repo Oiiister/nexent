@@ -54,7 +54,10 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { ModelSelector, type ModelOption } from "../ui/model-selector";
-import { ComposerAttachments } from "../ui/attachment";
+import {
+  ComposerAttachmentIngestSettings,
+  ComposerAttachments,
+} from "../ui/attachment";
 import {
   Collapsible,
   CollapsibleContent,
@@ -81,6 +84,7 @@ import {
 } from "../ui/skill-directives";
 import { ordinarySendError, protectOrdinarySend } from "../utils/ordinary-send";
 import { ComposerAnnotationChip } from "./annotation-chip";
+import { markFileForKnowledgeBaseIngest } from "../adapter/attachment-adapter";
 import {
   toMessageAnnotationWireItems,
   type MessageAnnotationsControl,
@@ -363,6 +367,18 @@ export const Composer: FC<ComposerProps> = ({
     const threadId = runtime.threads.getState().mainThreadId;
     const thread = runtime.threads.getById(threadId);
     const composerState = thread.composer.getState();
+    if (
+      composerState.attachments.length > 0 &&
+      attachmentIngestEnabled &&
+      attachmentIngestIndex
+    ) {
+      composerState.attachments.forEach((attachment) => {
+        const file = (attachment as { file?: File }).file;
+        if (file) {
+          markFileForKnowledgeBaseIngest(file, attachmentIngestIndex);
+        }
+      });
+    }
     if (submission) {
       event?.preventDefault();
       if (
@@ -592,6 +608,36 @@ export const Composer: FC<ComposerProps> = ({
   const hasAttachments = useAuiState(
     (state) => state.composer.attachments.length > 0
   );
+  const { data: attachmentKnowledgeBases } = useComposerKnowledgeBases(
+    hasAttachments,
+    false
+  );
+  const [attachmentIngestEnabled, setAttachmentIngestEnabled] =
+    useState(false);
+  const [attachmentIngestIndex, setAttachmentIngestIndex] = useState("");
+  useEffect(() => {
+    if (!hasAttachments) {
+      setAttachmentIngestEnabled(false);
+      setAttachmentIngestIndex("");
+    }
+  }, [hasAttachments]);
+  useEffect(() => {
+    if (
+      !attachmentIngestEnabled ||
+      attachmentIngestIndex ||
+      !attachmentKnowledgeBases?.length
+    ) {
+      return;
+    }
+    setAttachmentIngestIndex(
+      attachmentKnowledgeBases[0].indexName ||
+        attachmentKnowledgeBases[0].id
+    );
+  }, [
+    attachmentIngestEnabled,
+    attachmentIngestIndex,
+    attachmentKnowledgeBases,
+  ]);
   const agentCount = workbenchResources?.agents.length ?? 0;
   const skillCount = workbenchResources?.skills.length ?? 0;
   const knowledgeIds =
@@ -904,6 +950,20 @@ export const Composer: FC<ComposerProps> = ({
                   disabled={disabled || isRunning || removingResource}
                   onRemove={(id) => void onRemoveResource(id)}
                 />
+                {hasAttachments && (
+                  <ComposerAttachmentIngestSettings
+                    enabled={attachmentIngestEnabled}
+                    indexName={attachmentIngestIndex}
+                    options={(attachmentKnowledgeBases ?? []).map((kb) => ({
+                      id: kb.id,
+                      indexName: kb.indexName || kb.id,
+                      name: kb.name,
+                    }))}
+                    disabled={isRunning || disabled}
+                    onEnabledChange={setAttachmentIngestEnabled}
+                    onIndexChange={setAttachmentIngestIndex}
+                  />
+                )}
                 {hasAttachments && <ComposerAttachments />}
               </div>
             )}

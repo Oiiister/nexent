@@ -2016,6 +2016,17 @@
       ]
     },
     {
+      "method": "POST",
+      "path": "/api/file/ingest-existing",
+      "transport": "http",
+      "target": "management",
+      "source": "backend/management/api/file/file_management.py",
+      "route_id": "route-9c1f4b2a7d3e6f01",
+      "credential_kinds": [
+        "session"
+      ]
+    },
+    {
       "method": "GET",
       "path": "/api/file/storage",
       "transport": "http",

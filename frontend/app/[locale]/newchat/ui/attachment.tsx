@@ -485,6 +485,64 @@ export const ComposerAddAttachment: FC<ComposerAddAttachmentProps> = ({
   );
 };
 
+export interface ComposerAttachmentIngestOption {
+  id: string;
+  indexName: string;
+  name: string;
+}
+
+interface ComposerAttachmentIngestSettingsProps {
+  enabled: boolean;
+  indexName: string;
+  options: ComposerAttachmentIngestOption[];
+  disabled?: boolean;
+  onEnabledChange: (enabled: boolean) => void;
+  onIndexChange: (indexName: string) => void;
+}
+
+export const ComposerAttachmentIngestSettings: FC<
+  ComposerAttachmentIngestSettingsProps
+> = ({
+  enabled,
+  indexName,
+  options,
+  disabled,
+  onEnabledChange,
+  onIndexChange,
+}) => {
+  const { t } = useTranslation();
+  const unavailable = options.length === 0;
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-2 rounded-lg border border-border/60 bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
+      <label className="inline-flex cursor-pointer items-center gap-2">
+        <input
+          type="checkbox"
+          className="size-3.5 accent-primary"
+          checked={enabled}
+          disabled={disabled || unavailable}
+          onChange={(event) => onEnabledChange(event.target.checked)}
+        />
+        <span>{t("chat.composer.ingestToKnowledgeBase")}</span>
+      </label>
+      {enabled && (
+        <select
+          className="h-7 max-w-56 rounded-md border border-border bg-background px-2 text-xs text-foreground outline-none"
+          value={indexName}
+          disabled={disabled || unavailable}
+          onChange={(event) => onIndexChange(event.target.value)}
+        >
+          {options.map((option) => (
+            <option key={option.id} value={option.indexName}>
+              {option.name}
+            </option>
+          ))}
+        </select>
+      )}
+      {unavailable && <span>{t("chat.composer.ingestNoKnowledgeBase")}</span>}
+    </div>
+  );
+};
+
 export const ComposerAttachments: FC<{ className?: string }> = ({
   className,
 }) => {

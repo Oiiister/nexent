@@ -176,6 +176,14 @@ ALLOWED_CHUNK_FIELDS = {
     "language",
     "author",
     "date",
+    "page_no",
+    "block_index",
+    "chunk_index",
+    "parse_id",
+    "document_id",
+    "section_path",
+    "parser",
+    "bbox",
 }
 
 # Configure logging

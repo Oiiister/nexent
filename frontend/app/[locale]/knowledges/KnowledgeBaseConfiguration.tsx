@@ -297,6 +297,8 @@ function DataConfig({ isActive }: DataConfigProps) {
       >
     >({});
   const [uploadFiles, setUploadFiles] = useState<File[]>([]);
+  const [parseStrategy, setParseStrategy] = useState("nexent_native");
+  const [mineruChunkMode, setMineruChunkMode] = useState("section");
   const [hasClickedUpload, setHasClickedUpload] = useState(false);
   const [showEmbeddingWarning, setShowEmbeddingWarning] = useState(false);
   const [showAutoDeselectModal, setShowAutoDeselectModal] = useState(false);
@@ -977,7 +979,12 @@ function DataConfig({ isActive }: DataConfigProps) {
           return;
         }
 
-        await uploadDocuments(newKB.id, filesToUpload);
+        await uploadDocuments(
+          newKB.id,
+          filesToUpload,
+          parseStrategy,
+          mineruChunkMode
+        );
         setUploadFiles([]);
 
         knowledgeBasePollingService
@@ -1025,7 +1032,12 @@ function DataConfig({ isActive }: DataConfigProps) {
           : "embedding",
       });
 
-      await uploadDocuments(kbId, filesToUpload);
+      await uploadDocuments(
+        kbId,
+        filesToUpload,
+        parseStrategy,
+        mineruChunkMode
+      );
       setUploadFiles([]);
 
       knowledgeBasePollingService.triggerKnowledgeBaseListUpdate(true);
@@ -1314,6 +1326,10 @@ function DataConfig({ isActive }: DataConfigProps) {
                     onSelectedGroupIdsChange={setNewKbGroupIds}
                     preserveSourceFile={newKbPreserveSourceFile}
                     onPreserveSourceFileChange={setNewKbPreserveSourceFile}
+                    parseStrategy={parseStrategy}
+                    onParseStrategyChange={setParseStrategy}
+                    mineruChunkMode={mineruChunkMode}
+                    onMineruChunkModeChange={setMineruChunkMode}
                     quotaLimitBytes={newKbQuotaBytes}
                     onQuotaLimitBytesChange={setNewKbQuotaBytes}
                     // Embedding model for create mode
@@ -1387,6 +1403,10 @@ function DataConfig({ isActive }: DataConfigProps) {
                     }
                   }}
                   permission={kbState.activeKnowledgeBase?.permission}
+                  parseStrategy={parseStrategy}
+                  onParseStrategyChange={setParseStrategy}
+                  mineruChunkMode={mineruChunkMode}
+                  onMineruChunkModeChange={setMineruChunkMode}
                   summaryFrequency={
                     kbState.activeKnowledgeBase?.summaryFrequency
                   }

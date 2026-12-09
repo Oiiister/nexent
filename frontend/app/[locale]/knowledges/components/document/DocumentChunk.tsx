@@ -49,6 +49,10 @@ interface Chunk {
   create_time?: string;
   score?: number; // Search score (0-1 range) - only present in search results
   source_type?: string; // Source type: "file" (nexent) or "datamate"
+  page_no?: number;
+  block_index?: number;
+  section_path?: string;
+  parser?: string;
 }
 
 interface ChunkFormValues {
@@ -703,6 +707,21 @@ const DocumentChunk: React.FC<DocumentChunkProps> = ({
                               </span>
                             </span>
                           </Tag>
+                          {chunk.page_no != null && (
+                            <Tag className="shrink-0 whitespace-nowrap px-1.5 text-xs font-medium border rounded-md">
+                              P{chunk.page_no}
+                            </Tag>
+                          )}
+                          {chunk.block_index != null && (
+                            <Tag className="shrink-0 whitespace-nowrap px-1.5 text-xs font-medium border rounded-md">
+                              B{chunk.block_index}
+                            </Tag>
+                          )}
+                          {chunk.section_path && (
+                            <Tag className="max-w-52 truncate px-1.5 text-xs font-medium border rounded-md">
+                              {chunk.section_path}
+                            </Tag>
+                          )}
                           {chunk.score !== undefined && (
                             <Tag
                               className="shrink-0 whitespace-nowrap px-1.5 text-xs font-medium border rounded-md"

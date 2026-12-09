@@ -9,6 +9,7 @@ import { fetchSkillsList } from "@/services/skillService";
 
 export interface ComposerKnowledgeBase {
   id: string;
+  indexName?: string;
   name: string;
   description: string;
   embeddingModel?: string;
@@ -51,14 +52,18 @@ export function useComposerKnowledgeBases(enabled = true, aidp = false) {
           ).knowledgeBases || [];
       return bases
         .filter((kb) => aidp || kb.knowledge_id != null)
-        .map((kb) => ({
-          id: String(aidp ? kb.id : kb.knowledge_id),
-          name: kb.display_name || kb.name,
-          description: kb.description || "",
-          embeddingModel: String(
-            kb.embeddingModelId ?? kb.embeddingModel ?? ""
-          ),
-        }));
+        .map((kb) => {
+          const id = String(aidp ? kb.id : kb.knowledge_id);
+          return {
+            id,
+            indexName: String(kb.index_name || id),
+            name: kb.display_name || kb.name,
+            description: kb.description || "",
+            embeddingModel: String(
+              kb.embeddingModelId ?? kb.embeddingModel ?? ""
+            ),
+          };
+        });
     },
     staleTime: 30_000,
   });
