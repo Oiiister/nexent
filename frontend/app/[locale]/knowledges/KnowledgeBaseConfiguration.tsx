@@ -2,7 +2,7 @@
 
 "use client";
 
-import { SAFETRACE_TAG, setSafetraceKbs } from "@/lib/safetraceKb";
+import { markSafetraceKb, setSafetraceKbs } from "@/lib/safetraceKb";
 import type React from "react";
 import type { TFunction } from "i18next";
 import {
@@ -15,7 +15,7 @@ import {
 } from "react";
 import { useTranslation } from "react-i18next";
 
-import { App, Modal, theme, Button, Input } from "antd";
+import { App, Modal, theme, Button, Input, Radio } from "antd";
 import {
   ArrowLeftOutlined,
   ExclamationCircleFilled,
@@ -278,6 +278,9 @@ function DataConfig({ isActive }: DataConfigProps) {
   // Create mode state
   const [isCreatingMode, setIsCreatingMode] = useState(false);
   const [newKbName, setNewKbName] = useState("");
+  const [newKbStorageBackend, setNewKbStorageBackend] = useState<
+    "nexent" | "safetrace"
+  >("nexent");
   const [newKbIngroupPermission, setNewKbIngroupPermission] =
     useState<string>("READ_ONLY");
   const [newKbGroupIds, setNewKbGroupIds] = useState<number[]>([]);
@@ -856,17 +859,15 @@ function DataConfig({ isActive }: DataConfigProps) {
 
   // Handle new knowledge base creation
   useEffect(() => {
-    const safetraceIds = (kbState.knowledgeBases || [])
-      .filter((kb: any) =>
-        (kb.tags || []).some(
-          (tag: string) =>
-            String(tag).toLowerCase() === SAFETRACE_TAG
-        )
-      )
-      .map((kb: any) => kb.index_name || kb.id)
-      .filter(Boolean);
-    setSafetraceKbs(safetraceIds);
-  }, [kbState.knowledgeBases]);
+    void (async () => {
+      const backends = await knowledgeBaseService.fetchKbBackends();
+      setSafetraceKbs(
+        Object.entries(backends)
+          .filter(([, backend]) => backend === "safetrace")
+          .map(([indexName]) => indexName)
+      );
+    })();
+  }, []);
 
   const handleCreateNew = () => {
     // Clear active knowledge base selection when entering create mode
@@ -980,6 +981,14 @@ function DataConfig({ isActive }: DataConfigProps) {
           newKbPreserveSourceFile,
           newKbQuotaBytes
         );
+
+        if (newKbStorageBackend === "safetrace") {
+          await knowledgeBaseService.registerKbBackend(
+            newKB.id,
+            "safetrace"
+          );
+          markSafetraceKb(newKB.id);
+        }
 
         setIsCreatingMode(false);
         setActiveKnowledgeBase(newKB);
@@ -1321,6 +1330,26 @@ function DataConfig({ isActive }: DataConfigProps) {
                 getContainer={() => contentRef.current || document.body}
               >
                 <div className="overflow-visible">
+                  {isCreatingMode && (
+                    <div className="px-5 pt-4">
+                      <div className="mb-2 text-sm font-medium">
+                        存储后端
+                      </div>
+                      <Radio.Group
+                        value={newKbStorageBackend}
+                        onChange={(event) =>
+                          setNewKbStorageBackend(event.target.value)
+                        }
+                      >
+                        <Radio.Button value="nexent">
+                          Nexent 原生
+                        </Radio.Button>
+                        <Radio.Button value="safetrace">
+                          Safetrace（MinerU + 证据索引）
+                        </Radio.Button>
+                      </Radio.Group>
+                    </div>
+                  )}
                   <DocumentList
                     key="create-mode"
                     documents={[]}

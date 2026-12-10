@@ -1247,6 +1247,28 @@ class KnowledgeBaseService {
   }
 
   // Get all files from a knowledge base, regardless of the existence of index
+  async fetchKbBackends(): Promise<Record<string, string>> {
+    try {
+      const response = await fetch(`${SAFETRACE_DOC_API}/api/v1/kb/backends`);
+      const data = await response.json();
+      const map: Record<string, string> = {};
+      (data.items || []).forEach((item: any) => {
+        map[item.index_name] = item.backend;
+      });
+      return map;
+    } catch {
+      return {};
+    }
+  }
+
+  async registerKbBackend(indexName: string, backend: string): Promise<void> {
+    await fetch(`${SAFETRACE_DOC_API}/api/v1/kb/backends`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ index_name: indexName, backend }),
+    });
+  }
+
   async getAllFiles(kbId: string, kbSource?: string): Promise<Document[]> {
     if (isSafetraceKb(kbId)) {
       const sfResponse = await fetch(`${SAFETRACE_DOC_API}/api/v1/kb/documents`);
