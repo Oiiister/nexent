@@ -2,6 +2,7 @@
 
 "use client";
 
+import { SAFETRACE_TAG, setSafetraceKbs } from "@/lib/safetraceKb";
 import type React from "react";
 import type { TFunction } from "i18next";
 import {
@@ -854,6 +855,19 @@ function DataConfig({ isActive }: DataConfigProps) {
   ]);
 
   // Handle new knowledge base creation
+  useEffect(() => {
+    const safetraceIds = (kbState.knowledgeBases || [])
+      .filter((kb: any) =>
+        (kb.tags || []).some(
+          (tag: string) =>
+            String(tag).toLowerCase() === SAFETRACE_TAG
+        )
+      )
+      .map((kb: any) => kb.index_name || kb.id)
+      .filter(Boolean);
+    setSafetraceKbs(safetraceIds);
+  }, [kbState.knowledgeBases]);
+
   const handleCreateNew = () => {
     // Clear active knowledge base selection when entering create mode
     // This prevents issues with chunk loading from previously selected KB

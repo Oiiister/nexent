@@ -66,7 +66,6 @@ import type { KBQuotaStatus, QuotaUsageResponse } from "@/types/quota";
 
 function KnowledgeTagRow({ children }: { children: React.ReactNode }) {
   const { t } = useTranslation("common");
-  const pathname = usePathname();
   const rowRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
   const [layout, setLayout] = useState<{
@@ -286,6 +285,7 @@ const KnowledgeBaseList: React.FC<KnowledgeBaseListProps> = ({
   onModelFilterChange,
 }) => {
   const { t } = useTranslation();
+  const pathname = usePathname();
 
   // Get user info for tenant ID
   const { user } = useAuthorizationContext();
@@ -818,7 +818,8 @@ const KnowledgeBaseList: React.FC<KnowledgeBaseListProps> = ({
           <Button
             icon={<DatabaseOutlined />}
             onClick={() => {
-              const segment = pathname.split("/")[1] || "zh";
+              const segment =
+                (pathname || window.location.pathname).split("/")[1] || "zh";
               window.location.href = `/${segment}/knowledges/safetrace`;
             }}
           >

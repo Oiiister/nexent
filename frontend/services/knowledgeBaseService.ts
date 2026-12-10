@@ -1,5 +1,9 @@
 // Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All rights reserved.
 
+import {
+  isSafetraceKb,
+  SAFETRACE_DOC_API,
+} from "@/lib/safetraceKb";
 import type { KnowledgeBaseDeletionPreview } from "@/types/knowledgeBase";
 // Unified encapsulation of knowledge base related API calls
 
@@ -1244,6 +1248,30 @@ class KnowledgeBaseService {
 
   // Get all files from a knowledge base, regardless of the existence of index
   async getAllFiles(kbId: string, kbSource?: string): Promise<Document[]> {
+    if (isSafetraceKb(kbId)) {
+      const sfResponse = await fetch(`${SAFETRACE_DOC_API}/api/v1/kb/documents`);
+      const sfData = await sfResponse.json();
+      return (sfData.items || []).map((item: any) => ({
+        id: item.document_id,
+        file_id: item.document_id,
+        kb_id: kbId,
+        name: item.filename,
+        type: this.getFileTypeFromName(item.filename || ""),
+        size: item.size || 0,
+        create_time: item.created_at || "",
+        chunk_num: item.chunk_count || 0,
+        token_num: 0,
+        status:
+          item.index_status === "done"
+            ? "COMPLETED"
+            : item.parse_status === "failed" || item.index_status === "failed"
+            ? "PROCESS_FAILED"
+            : item.parse_status === "completed"
+            ? "FORWARDING"
+            : "PROCESSING",
+        latest_task_id: "",
+      }));
+    }
     try {
       let response: Response;
       let result: any;
@@ -1325,6 +1353,20 @@ class KnowledgeBaseService {
     parseStrategy: string = "nexent_native",
     mineruChunkMode: string = "section"
   ): Promise<{ quota_status?: QuotaStatusResponse }> {
+    if (isSafetraceKb(kbId)) {
+      for (const file of files) {
+        const form = new FormData();
+        form.append("file", file);
+        const sfResponse = await fetch(`${SAFETRACE_DOC_API}/api/v1/kb/uploads`, {
+          method: "POST",
+          body: form,
+        });
+        if (!sfResponse.ok) {
+          throw new Error(`Safetrace upload failed: ${sfResponse.status}`);
+        }
+      }
+      return {};
+    }
     try {
       if (
         files.some((file) => file.size > KNOWLEDGE_BASE_MAX_FILE_SIZE_BYTES)
@@ -1791,6 +1833,27 @@ class KnowledgeBaseService {
     page: number;
     pageSize: number;
   }> {
+    if (isSafetraceKb(indexName) && pathOrUrl) {
+      const sfResponse = await fetch(
+        `${SAFETRACE_DOC_API}/api/v1/evidence/documents/${encodeURIComponent(
+          pathOrUrl
+        )}/chunks`
+      );
+      const sfData = await sfResponse.json();
+      const items = (sfData.items || []).map((chunk: any) => ({
+        id: chunk.chunk_id,
+        content: chunk.text,
+        page_no: chunk.page_no,
+        path_or_url: pathOrUrl,
+      }));
+      const start = (page - 1) * pageSize;
+      return {
+        chunks: items.slice(start, start + pageSize),
+        total: items.length,
+        page,
+        pageSize,
+      };
+    }
     try {
       const url = new URL(
         API_ENDPOINTS.knowledgeBase.chunks(indexName),
