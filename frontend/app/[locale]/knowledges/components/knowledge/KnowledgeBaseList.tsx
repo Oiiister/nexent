@@ -1,5 +1,6 @@
 // Copyright (c) 2025-2026 Huawei Technologies Co., Ltd. All rights reserved.
 import { hasRole } from "@/lib/roles";
+import { usePathname } from "next/navigation";
 
 import React, {
   useCallback,
@@ -27,6 +28,7 @@ import {
   SyncOutlined,
   SettingOutlined,
   FilterOutlined,
+  DatabaseOutlined,
 } from "@ant-design/icons";
 import {
   PencilRuler,
@@ -64,6 +66,7 @@ import type { KBQuotaStatus, QuotaUsageResponse } from "@/types/quota";
 
 function KnowledgeTagRow({ children }: { children: React.ReactNode }) {
   const { t } = useTranslation("common");
+  const pathname = usePathname();
   const rowRef = useRef<HTMLDivElement>(null);
   const moreRef = useRef<HTMLButtonElement>(null);
   const [layout, setLayout] = useState<{
@@ -812,6 +815,15 @@ const KnowledgeBaseList: React.FC<KnowledgeBaseListProps> = ({
               {t("knowledgeBase.button.dataMateConfig")}
             </Button>
           )}
+          <Button
+            icon={<DatabaseOutlined />}
+            onClick={() => {
+              const segment = pathname.split("/")[1] || "zh";
+              window.location.href = `/${segment}/knowledges/safetrace`;
+            }}
+          >
+            Safetrace 文档库
+          </Button>
           <Button type="primary" onClick={onCreateNew}>
             {t("knowledgeBase.card.create")}
           </Button>
