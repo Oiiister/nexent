@@ -121,6 +121,8 @@ interface DocumentListProps {
   embeddingModelInfo?: string;
   containerHeight?: string;
   isCreatingMode?: boolean;
+  storageBackend?: "nexent" | "safetrace";
+  onStorageBackendChange?: (value: "nexent" | "safetrace") => void;
   onNameChange?: (name: string) => void;
   hasDocuments?: boolean;
   isNewlyCreatedAndWaiting?: boolean; // New prop to track newly created KB waiting for documents
@@ -205,6 +207,8 @@ const DocumentListContainer = forwardRef<DocumentListRef, DocumentListProps>(
       embeddingModelInfo = "",
       containerHeight = "57vh",
       isCreatingMode = false,
+      storageBackend = "nexent",
+      onStorageBackendChange,
       onNameChange,
       hasDocuments = false,
       isNewlyCreatedAndWaiting = false, // New prop
@@ -1446,6 +1450,31 @@ const DocumentListContainer = forwardRef<DocumentListRef, DocumentListProps>(
 
                   {isAdvancedSettingsOpen && (
                     <div className="grid grid-cols-1 gap-2 rounded-2xl border border-gray-200 bg-gray-50/60 p-3">
+                      {isCreatingMode && onStorageBackendChange && (
+                        <div>
+                          <label className="mb-1 block text-xs font-medium text-gray-900">
+                            存储后端
+                          </label>
+                          <Select
+                            value={storageBackend}
+                            onChange={(value) =>
+                              onStorageBackendChange(value)
+                            }
+                            className="w-full"
+                            size="middle"
+                            options={[
+                              {
+                                value: "nexent",
+                                label: "Nexent 原生",
+                              },
+                              {
+                                value: "safetrace",
+                                label: "Safetrace（MinerU + 证据索引）",
+                              },
+                            ]}
+                          />
+                        </div>
+                      )}
                       <Can permission="kb.groups:update">
                         <div>
                           <label className="mb-1 block text-xs font-medium text-gray-900">

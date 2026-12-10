@@ -1330,26 +1330,6 @@ function DataConfig({ isActive }: DataConfigProps) {
                 getContainer={() => contentRef.current || document.body}
               >
                 <div className="overflow-visible">
-                  {isCreatingMode && (
-                    <div className="px-5 pt-4">
-                      <div className="mb-2 text-sm font-medium">
-                        存储后端
-                      </div>
-                      <Radio.Group
-                        value={newKbStorageBackend}
-                        onChange={(event) =>
-                          setNewKbStorageBackend(event.target.value)
-                        }
-                      >
-                        <Radio.Button value="nexent">
-                          Nexent 原生
-                        </Radio.Button>
-                        <Radio.Button value="safetrace">
-                          Safetrace（MinerU + 证据索引）
-                        </Radio.Button>
-                      </Radio.Group>
-                    </div>
-                  )}
                   <DocumentList
                     key="create-mode"
                     documents={[]}
@@ -1373,6 +1353,8 @@ function DataConfig({ isActive }: DataConfigProps) {
                     onParseStrategyChange={setParseStrategy}
                     mineruChunkMode={mineruChunkMode}
                     onMineruChunkModeChange={setMineruChunkMode}
+                    storageBackend={newKbStorageBackend}
+                    onStorageBackendChange={setNewKbStorageBackend}
                     quotaLimitBytes={newKbQuotaBytes}
                     onQuotaLimitBytesChange={setNewKbQuotaBytes}
                     // Embedding model for create mode
